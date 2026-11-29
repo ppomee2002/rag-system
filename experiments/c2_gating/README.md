@@ -103,6 +103,20 @@ Controlled Replay, Mid 200, B/C/Cbn x 동시 1/4/16, 반복 2, 조건 순서 셔
 2 가 성립하지 않으면 No-go 로 보고하고 원인을 분석한다 (부정적 결과도 그대로 보고). 수치 기준 (예: "상당 부분") 은 smoke·probe
 결과로 분산을 본 뒤 정한다.
 
+## 7a. Quick Go/No-go (예비, 2026-11-29 — 논문용 아님)
+
+Controlled Replay, memo on (smoke 통과 시), 반복 1. Mid 200 에서 action 비율 유지 q20 ⊂ q64 (seed 42,
+`make_quick_sets.py`). c=1 x q20, c=16 x q64, B/C/Cbn. `server/quick.sh` (gate / sets / web / estimate / high
+/ low / report). 판정 `quick_report.py`: Q1 c=1 Cbn<B (짝 차이 CI), Q2 c=16 C 손실 대비 Cbn 손실, Q3 Cbn 낭비
+external forward 0, Q4 c=1 grading 증가 합 / correction 대기 감소 합. `estimate_quick.py` 는 실측 T5 시간 +
+web 문단 수로 만든 **추정** (실측 아님).
+
+코드 구조상 예상 (실측으로 확인할 것): T5 queue 가 job 단위 FIFO 이고 요청의 grading job 이 항상 그 요청의
+speculative external job 보다 앞에 있어, C 의 낭비 external T5 는 grading 직후 worker 가 그 job 을 먼저 꺼내는
+경합 (최대 1 batch) 으로 제한된다 -> C 와 Cbn 의 T5 작업량 차이가 작을 수 있다 (Q2 전제). B 에서 Ambiguous 는
+internal refinement 가 rewrite+web 을 이미 숨기므로 Cbn 의 c=1 이득은 주로 Incorrect 에서 생기고, Correct /
+Ambiguous 는 speculative rewrite 의 T5 경합 비용만 낸다 (Q1, Q4).
+
 ## 8. 파일
 
 ```

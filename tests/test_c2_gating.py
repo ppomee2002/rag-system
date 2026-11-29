@@ -443,3 +443,40 @@ def test_resolve_mode_a_synthetic(tmp_path):
     assert res["answers"] == str(ans) and res["official_match"] == {"rag": (1, 6), "crag": (2, 6)}
     args.expect_crag = 3
     assert not m.cmd_resolve(args)["ok"]
+
+
+# ---------------------------------------------------------------- quick go/no-go
+def test_quick_sets_nested_and_ratio():
+    m = _load("make_quick_sets")
+    acts = ["correct"] * 110 + ["ambiguous"] * 59 + ["incorrect"] * 31
+    mid = list(range(1000, 1200))
+    action_of = dict(zip(mid, acts, strict=True))
+    sets, info = m.nested_subsets(mid, action_of, [20, 64], 42)
+    assert info["nested"] and set(sets[20]) <= set(sets[64])
+    assert info["compositions"]["20"] == {"correct": 11, "ambiguous": 6, "incorrect": 3}
+    assert info["compositions"]["64"] == {"correct": 35, "ambiguous": 19, "incorrect": 10}
+    assert sets == m.nested_subsets(mid, action_of, [20, 64], 42)[0]  # seed 고정 재현
+
+
+def test_estimate_model_orders():
+    m = _load("estimate_quick")
+    p = {"g": 4.0, "I": 4.0, "X": 10.0, "rw": 1.5, "web": 1.5, "gen": 3.0, "s": 1.5, "pair": 0.46}
+    # ambiguous: internal (4s) 가 rewrite+web (3s) 를 이미 숨김 -> Cbn 은 경합 비용만
+    assert m.per_request(p, "ambiguous", "Cbn", "overlap") > m.per_request(p, "ambiguous", "B", "x")
+    # incorrect: rewrite+web 을 grading 뒤에 숨김 -> Cbn 이득
+    assert m.per_request(p, "incorrect", "Cbn", "overlap") < m.per_request(p, "incorrect", "B", "x")
+    assert m.per_request(p, "correct", "C", "overlap") >= m.per_request(
+        p, "correct", "Cbn", "overlap"
+    )
+
+
+def test_quick_report_on_mock(mock_run, tmp_path):
+    m = _load("quick_report")
+    _, run_dir = mock_run
+    d = m.main([str(run_dir), "--name", "t", "--out-root", str(tmp_path)])
+    q = json.loads((d / "quick.json").read_text(encoding="utf-8"))
+    assert q["verdicts"]["Q3"]["verdict"] == "YES"
+    assert "Q1" in q["verdicts"] and "Q4" in q["verdicts"]
+    p = q["paired"]["c1"]["Cbn"]
+    assert p["n"] == 9 and p["e2e"]["all"]["n"] == 9
+    assert "B@c4" in q["contention"]

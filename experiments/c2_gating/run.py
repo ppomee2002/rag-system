@@ -242,7 +242,9 @@ def main(argv=None):
     ap.add_argument("--repeats", type=int, default=2)
     ap.add_argument("--order", default="shuffled", choices=["shuffled", "rotated", "fixed"])
     ap.add_argument(
-        "--purpose", default="pre", choices=["smoke", "gonogo", "main", "sensitivity", "pre"]
+        "--purpose",
+        default="pre",
+        choices=["smoke", "quick", "gonogo", "main", "sensitivity", "pre"],
     )
     ap.add_argument("--run-id", default=None)
     ap.add_argument("--mock", action="store_true", help="T5·generator 를 mock 으로 (로컬 점검)")
