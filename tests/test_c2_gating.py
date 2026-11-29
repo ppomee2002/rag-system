@@ -648,3 +648,21 @@ def test_analyze_trace_on_mock(mock_run, tmp_path):
         q = cd["modes"]["C"]["queue"]["hol"]
         assert sum(q["ahead_sum"].values()) <= q["wait_sum"] + 1.0
     assert (d / "requests.csv").exists() and (d / "trace_report.md").exists()
+
+
+def test_sim_sched_on_mock(mock_run, tmp_path):
+    import importlib
+
+    sys.path.insert(0, str(ROOT / "experiments" / "c2_gating"))
+    m = importlib.import_module("sim_sched")  # dataclass 는 sys.modules 등록 필요
+    _, run_dir = mock_run
+    d = m.main([str(run_dir), "--name", "t", "--out-root", str(tmp_path)])
+    s = json.loads((d / "sim.json").read_text(encoding="utf-8"))
+    for c in ("c1", "c4"):
+        cd = s["cells"][c]
+        assert len(cd["policies"]) == 3 * 9 * 2
+        for v in cd["validation"].values():  # FIFO 재현 (mock 은 ms 단위 thread 경합 오차 있음)
+            assert abs(v["rel_err_mean"]) < 0.05
+            assert v["per_request_mae_s"] < 0.1 * v["measured_mean"]
+        for key, v in cd["policies"].items():
+            assert v["vs_B_bypass"]["n"] == 9, key
