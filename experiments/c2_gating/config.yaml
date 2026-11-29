@@ -37,6 +37,8 @@ web:
   latency_scale: 1.0
   wikipedia_only: true          # 공식: 검색 결과 중 wikipedia 페이지 문단만
   top_k: 5
+  page_text: raw_lines          # raw_lines (s1, Tavily raw_content 줄) | html_p (공식 <p>, configs/html_p.yaml)
+  page_latency: recorded        # html_p 의 page fetch 지연 재현 (raw_lines 에는 영향 없음)
 
 run:
   warmup_queries: 3             # 조건마다 측정 전 순차 실행 (측정 집합 밖 질문)

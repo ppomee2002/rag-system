@@ -480,3 +480,153 @@ def test_quick_report_on_mock(mock_run, tmp_path):
     p = q["paired"]["c1"]["Cbn"]
     assert p["n"] == 9 and p["e2e"]["all"]["n"] == 9
     assert "B@c4" in q["contention"]
+
+
+# ---------------------------------------------------------------- html_p (공식 test_page_loader)
+HTML = """<html><body><h1>Item <i>Zero</i></h1>
+<p>short</p><p>This is the first real paragraph about item zero.</p>
+<ul><li>list item that is long enough to count</li></ul>
+<table><tr><td>table cell long enough text</td></tr></table>
+<p>Second paragraph
+with a newline inside it.</p><p>tiny words</p></body></html>"""
+
+
+def test_official_page_strips_matches_rule():
+    from bs4 import BeautifulSoup
+
+    m = _load("c2_pages")
+    strips, info = m.official_page_strips(HTML)
+    soup = BeautifulSoup(HTML, "html.parser")  # 공식 test_page_loader 그대로
+    title = soup.find("h1").text
+    want = [title + ": " + p.text for p in soup.find_all("p") if len(p.text) > 10]
+    assert strips == want and info["n_p"] == 4 and len(strips) == 2  # "tiny words" = 10자 제외
+    assert "list item" not in " ".join(strips)  # <li>, <td> 는 제외
+    assert "\n" in strips[1]  # p.text 의 줄바꿈 유지 (공식과 같음)
+    assert m.official_page_strips("<p>no heading paragraph here</p>")[0] == []
+
+
+def make_pages(web: Path, tmp: Path, latency: float = 0.01) -> Path:
+    from c2_web import wiki_urls
+
+    rows = []
+    for line in web.read_text(encoding="utf-8").splitlines():
+        r = json.loads(line)
+        for k, u in enumerate(wiki_urls(r)):
+            strips = (
+                []
+                if k == 2
+                else [
+                    f"I{r['query_id']}: page {k} paragraph {m} about item words" for m in range(3)
+                ]
+            )
+            rows.append({"url": u, "status": "ok", "latency": latency, "strips": strips})
+    p = tmp / "page_cache.jsonl"
+    p.write_text("\n".join(json.dumps(x) for x in rows), encoding="utf-8")
+    return p
+
+
+def test_web_replay_html_p(tmp_path):
+    from c2_web import WebReplay
+
+    from rag.crag_official.refinement import web_strips
+
+    _, web = make_repo(tmp_path)
+    pages = make_pages(web, tmp_path, 0.02)
+    raw = WebReplay([web], page_text="raw_lines")
+    htm = WebReplay([web], page_text="html_p", page_cache=[pages])
+    d_raw = raw.docs_for("0")
+    d_htm = htm.docs_for("0")
+    assert len(web_strips(d_raw[0])[0]) == 18  # 3 페이지 x 6 줄
+    assert len(web_strips(d_htm[0])[0]) == 6  # 2 페이지 x 3 문단 (빈 페이지 제외)
+    assert abs(d_htm[3] - 0.06) < 1e-9 and d_raw[3] == 0.0
+    r = htm.lookup("0", "x", threading.Event())
+    assert abs(r.latency - (0.03 + 0.06)) < 1e-9  # Tavily 지연 + page fetch 합
+    assert not htm.missing_pages("0")
+    with pytest.raises(ValueError):
+        WebReplay([web], page_text="html_p")
+
+
+def test_html_p_mock_run_and_diag(tmp_path):
+    c2run = _load("run")
+    repo, web = make_repo(tmp_path)
+    pages = make_pages(web, tmp_path)
+    out = c2run.main(
+        [
+            "--mode-a-config",
+            str(ROOT / "experiments/official_crag/configs/mode_a_llama2_7b_tp2.yaml"),
+            "--overlay",
+            str(ROOT / "experiments/c2_gating/configs/html_p.yaml"),
+            "--repo",
+            str(repo),
+            "--web-cache",
+            str(web),
+            "--page-cache",
+            str(pages),
+            "--limit",
+            "9",
+            "--mock",
+            "--modes",
+            "B,C,Cbn",
+            "--concurrency",
+            "1,4",
+            "--repeats",
+            "1",
+            "--purpose",
+            "smoke",
+            "--output-dir",
+            str(tmp_path / "results"),
+            "--set",
+            "run.warmup_queries=2",
+            "--set",
+            "run.gpu_sample_ms=0",
+            "--set",
+            "t5_service.memo=true",
+            "--set",
+            "t5_service.memo_verify=true",
+        ]
+    )
+    s = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    meta = json.loads((out / "run_meta.json").read_text(encoding="utf-8"))
+    assert "page_text" in json.dumps(meta, ensure_ascii=False)
+    for d in sorted((out / "conds").iterdir()):
+        for c in (json.loads(x) for x in (d / "chains.jsonl").read_text().splitlines() if x):
+            if c["status"] == "done":
+                assert c["n_strips"] == 6  # html_p strip 만 채점
+    rep = _load("smoke_check").check(out)
+    assert rep["all_ok"], [r for r in rep["checks"] if not r["ok"]]
+    assert any("speculative 경로 취소" in r["check"] for r in rep["checks"])
+    assert s["conditions"]
+
+    # diag (CPU) — 같은 기록으로 raw_lines vs html_p
+    sc = tmp_path / "scores"
+    sc.mkdir()
+    sc.joinpath("scores.jsonl").write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "index": i,
+                    "action": ("correct", "ambiguous", "incorrect")[i % 3],
+                    "scores": [0] * 10,
+                }
+            )
+            for i in range(12)
+        ),
+        encoding="utf-8",
+    )
+    dd = _load("diag_external").main(
+        [
+            "--web-cache",
+            str(web),
+            "--page-cache",
+            str(pages),
+            "--scores",
+            str(sc),
+            "--name",
+            "t",
+            "--output-dir",
+            str(tmp_path / "results"),
+        ]
+    )
+    summ = json.loads((dd / "summary.json").read_text(encoding="utf-8"))
+    assert summ["raw_lines"]["pairs"]["mean"] == 18 and summ["html_p"]["pairs"]["mean"] == 6
+    assert summ["page_status"]["empty_p"] == 12 and summ["quick_estimate_html_p"]

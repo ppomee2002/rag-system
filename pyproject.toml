@@ -27,6 +27,7 @@ crag = [
 official = [
     "sentencepiece>=0.2",
     "protobuf>=4",
+    "beautifulsoup4>=4.12",  # 공식 external test_page_loader (HTML <p>) 재현 (c2_gating html_p)
 ]
 
 [dependency-groups]

@@ -90,6 +90,21 @@ def check(run_dir: Path) -> dict:
         else:
             add(f"[{cid}] (참고) C 의 Correct external refinement", True, ce)
         if mode in ("C", "Cbn"):
+            cs = c.get("chain_status") or {}
+            n_cancel = sum(v for k, v in cs.items() if str(k).startswith("cancelled"))
+            n_corr = c["action_counts"].get("correct", 0)
+            add(
+                f"[{cid}] Correct 판정 요청의 speculative 경로 취소 (취소 chain 수 = Correct 수)",
+                # C: 취소 전에 끝난 external job (cancel_effect=after_done) 은
+                # 취소가 아니라 낭비로 기록됨
+                n_cancel + ((c["t5"].get("cancel_effects") or {}).get("after_done", 0)) == n_corr,
+                {
+                    "chain_status": cs,
+                    "n_correct": n_corr,
+                    "t5_cancel_effects": c["t5"].get("cancel_effects"),
+                    "correct_external_refine": ce,
+                },
+            )
             ov = c["overlap"]
             add(
                 f"[{cid}] grading 과 correction 경로 실제 중첩",

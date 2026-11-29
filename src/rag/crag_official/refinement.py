@@ -164,10 +164,18 @@ def official_passages_from_line(retrieved_psgs_line: str) -> list[str]:
 
 
 def web_strips(web_docs) -> tuple[list[str], list[str | None]]:
-    """web 문서 -> "제목: 문단" strip (공식 test_page_loader 의 10자 초과 문단 규칙)."""
+    """web 문서 -> "제목: 문단" strip (공식 test_page_loader 의 10자 초과 문단 규칙).
+
+    문서 metadata 에 `official_strips` (공식 test_page_loader 와 같은 방식으로 HTML `<p>` 에서 만든
+    strip 목록) 가 있으면 그대로 쓴다. 없으면 본문을 줄 단위로 나눈다 (기존 동작)."""
     strips: list[str] = []
     origins: list[str | None] = []
     for d in web_docs:
+        given = (d.metadata or {}).get("official_strips")
+        if given is not None:
+            strips += list(given)
+            origins += [d.id] * len(given)
+            continue
         title = (d.metadata or {}).get("title") or ""
         for para in d.text.split("\n"):
             if len(para) > 10:

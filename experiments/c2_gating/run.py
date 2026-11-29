@@ -232,6 +232,12 @@ def main(argv=None):
     ap.add_argument("--repo", default=str(ROOT / "third_party" / "CRAG"))
     ap.add_argument("--answers", default=None, help="Self-RAG popqa_longtail_w_gs.jsonl")
     ap.add_argument("--web-cache", action="append", default=[], help="prefetch_web.py 결과")
+    ap.add_argument(
+        "--page-cache",
+        action="append",
+        default=[],
+        help="prefetch_pages.py 결과 (web.page_text=html_p 일 때 필요)",
+    )
     ap.add_argument("--reference-scores", default=None, help="MODE A score run (판정 대조·층화)")
     ap.add_argument("--reference-preds", default=None, help="MODE A generate_crag run (예측 대조)")
     ap.add_argument("--indices-file", action="append", default=[])
@@ -277,10 +283,20 @@ def main(argv=None):
         wcfg.get("wikipedia_only", True),
         wcfg.get("top_k", 5),
         wcfg.get("latency_scale", 1.0),
+        wcfg.get("page_text", "raw_lines"),
+        a.page_cache,
+        wcfg.get("page_latency", "recorded"),
     )
     missing = [i for i in idx if web.recorded_latency(str(i)) is None]
     if missing and not cfg["run"].get("allow_web_miss", False):
         raise SystemExit(f"web 기록 없는 질문 {len(missing)}개: {missing[:10]}")
+    no_page = {i: web.missing_pages(str(i)) for i in idx}
+    no_page = {i: u for i, u in no_page.items() if u}
+    if no_page:
+        raise SystemExit(
+            f"page cache 에 없는 페이지가 있는 질문 {len(no_page)}개: "
+            f"{list(no_page.items())[:3]} -> prefetch_pages.py"
+        )
     modes = a.modes.split(",")
     concs = [int(x) for x in a.concurrency.split(",")]
     plan = make_plan(modes, concs, a.repeats, seed, a.order)
@@ -289,7 +305,9 @@ def main(argv=None):
     warmup = [
         i
         for i in warmup_pool(len(items), seed)
-        if i not in sel_set and web.recorded_latency(str(i)) is not None
+        if i not in sel_set
+        and web.recorded_latency(str(i)) is not None
+        and not web.missing_pages(str(i))
     ][:n_warm]
     if len(warmup) < n_warm:
         raise SystemExit(

@@ -38,7 +38,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from c2_data import ACTIONS, load_items, read_jsonl, reference_actions  # noqa: E402
-from c2_web import page_docs  # noqa: E402
+from c2_web import WebReplay  # noqa: E402
 
 from rag.crag_official import source  # noqa: E402
 from rag.crag_official.evaluator import normalize_passage  # noqa: E402
@@ -55,10 +55,11 @@ MEASURED = {
 }
 
 
-def ext_pairs(row: dict | None, top_k: int, wiki_only: bool, memo: bool) -> int | None:
-    if row is None:
+def ext_pairs(web: WebReplay, qid: str, memo: bool) -> int | None:
+    got = web.docs_for(qid)
+    if got is None or web.missing_pages(qid):
         return None
-    pages, _, _ = page_docs(row, top_k, wiki_only)
+    pages = got[0]
     strips, _ = web_strips(pages)
     todo = [s for s in strips if len(s.split()) >= source.SHORT_STRIP_MIN_WORDS]
     return len(set(todo)) if memo else len(todo)
@@ -69,6 +70,8 @@ def calibrate(run_dir: Path) -> dict:
     per_pair = defaultdict(list)
     rw, gen = [], []
     for d in sorted((run_dir / "conds").iterdir()):
+        if not (d / "summary.json").exists():  # 중단된 조건 (job 기록 없음)
+            continue
         for j in read_jsonl(d / "t5_jobs.jsonl"):
             if j.get("n_batches") and j.get("forward_s"):
                 per_pair[j["kind"]].append(j["forward_s"] / j["n_batches"])
@@ -168,6 +171,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--scores", required=True)
     ap.add_argument("--web-cache", action="append", required=True)
+    ap.add_argument("--page-cache", action="append", default=[], help="html_p 기록")
+    ap.add_argument("--page-text", default="raw_lines", choices=["raw_lines", "html_p"])
     ap.add_argument("--indices-file", action="append", required=True)
     ap.add_argument("--c16", action="append", default=[], help="c=16 로 돌릴 indices 파일")
     ap.add_argument("--repo", default=str(ROOT / "third_party" / "CRAG"))
@@ -181,10 +186,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     items, _ = load_items(a.repo)
     ref = reference_actions(a.scores)
-    rows = {}
-    for p in a.web_cache:
-        for r in read_jsonl(p):
-            rows.setdefault(str(r.get("query_id")), r)
+    web = WebReplay(a.web_cache, page_text=a.page_text, page_cache=a.page_cache, top_k=a.top_k)
+    rows = web.rows
     cal = calibrate(Path(a.calib_run)) if a.calib_run else None
     pair = MEASURED["pair_s_refine"]
     g_pair = MEASURED["grading_s_10docs"] / 10
@@ -225,9 +228,10 @@ def main(argv=None):
         for i in idx:
             act = ref[i]["action"]
             row = rows.get(str(i))
-            if row is None:
+            xp = ext_pairs(web, str(i), a.memo)
+            if xp is None:
                 missing.append(i)
-            xp = ext_pairs(row, a.top_k, True, a.memo) or 0
+                xp = 0
             n_doc = sum(1 for p in items[i].passages if normalize_passage(p).strip())
             qs.append(
                 {
@@ -237,7 +241,9 @@ def main(argv=None):
                     "I": prm["I_corr"] if act != "incorrect" else 0.0,
                     "X_pairs": xp,
                     "X": xp * ext_pair if act != "correct" else 0.0,
-                    "web": float(row["latency"]) if row else 0.0,
+                    "web": (float(row["latency"]) + (web.docs_for(str(i)) or [0, 0, 0, 0])[3])
+                    if row and xp is not None and not web.missing_pages(str(i))
+                    else (float(row["latency"]) if row else 0.0),
                 }
             )
         est = estimate(qs, prm, a.warmup, f in a.c16)

@@ -65,13 +65,17 @@ def nested_subsets(
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mid", required=True, help="make_workload_sets.py 의 mid.txt")
+    ap.add_argument(
+        "--mid", required=True, help="mid.txt (make_workload_sets.py) 또는 run 의 plan.json"
+    )
     ap.add_argument("--scores", required=True, help="MODE A score run")
     ap.add_argument("--sizes", default="20,64")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--name", required=True)
     a = ap.parse_args(argv)
-    mid = [int(x) for x in Path(a.mid).read_text(encoding="utf-8").split()]
+    text = Path(a.mid).read_text(encoding="utf-8")
+    # run.py 의 plan.json (indices) 도 받는다 (예: s1 smoke 12문항 -> 판정별 2문항)
+    mid = json.loads(text)["indices"] if a.mid.endswith(".json") else [int(x) for x in text.split()]
     action_of = {int(r["index"]): r["action"] for r in read_jsonl(Path(a.scores) / "scores.jsonl")}
     sizes = [int(x) for x in a.sizes.split(",")]
     sets, info = nested_subsets(mid, action_of, sizes, a.seed)

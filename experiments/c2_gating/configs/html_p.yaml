@@ -1,0 +1,11 @@
+# C2 gating — external 페이지 문단을 공식 test_page_loader 규칙으로 (2026-11-29, s1 이후)
+#   --overlay experiments/c2_gating/configs/html_p.yaml --page-cache <prefetch_pages.py 결과>
+# s1 (raw_lines) 결과와 섞지 않는다: run id 접두 htmlp_, 결과 폴더 분리.
+web:
+  page_text: html_p             # h1 제목 + len(p.text) > 10 인 <p>, 개수 제한 없음 (공식과 같음)
+  page_latency: recorded        # 기록된 page fetch 지연 합을 web 지연 뒤에 더함 (B/C/Cbn 공통)
+
+deviations:
+  page_text: "공식과 같은 규칙 (requests.get -> BeautifulSoup html.parser -> h1 제목 + len(p.text)>10 인 <p>, 제한 없음). 남은 차이: 페이지 URL 은 Tavily 상위 5개 결과 중 wikipedia.org (공식 serper organic[:5] 중 'wikipedia'), 페이지 내용은 현재 시점 Wikipedia, User-Agent 지정 (Wikimedia 정책)"
+  external_refinement_input: "web 검색 엔진 (Tavily vs serper) 과 페이지 시점 차이로 페이지 수·문단 수가 공식 원본과 다를 수 있음. s1 (raw_lines: Tavily raw_content 의 줄) 보다 문단 수가 공식에 가까움"
+  web_latency: "기록된 Tavily 지연 + 기록된 page fetch 지연 (순차 합) 재현"

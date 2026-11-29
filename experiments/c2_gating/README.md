@@ -117,6 +117,24 @@ speculative external job 보다 앞에 있어, C 의 낭비 external T5 는 grad
 internal refinement 가 rewrite+web 을 이미 숨기므로 Cbn 의 c=1 이득은 주로 Incorrect 에서 생기고, Correct /
 Ambiguous 는 speculative rewrite 의 T5 경합 비용만 낸다 (Q1, Q4).
 
+## 7b. External 문단 = 공식 test_page_loader (html_p, 2026-11-29)
+
+s1 smoke (raw_lines) 에서 Ambiguous/Incorrect 요청당 external pairs 113~2,586 (pair 당 0.46s, B c=1 E2E 의 ~95%).
+원인: `raw_lines` 는 Tavily raw_content 의 **모든 줄** (목록·표·참고문헌·내비게이션) 을 strip 으로 쓴다. 공식
+(`external_knowledge_preparation.py` test_page_loader) 은 HTML 의 h1 제목 + `len(p.text) > 10` 인 **`<p>` 만**
+쓰며 개수 제한은 없다. `configs/html_p.yaml` + `prefetch_pages.py` (페이지 한 번 기록) + `--page-cache` 로 같은
+규칙을 재생한다 (strip 상한 없음, B/C/Cbn 같은 page cache·fetch 지연·memo·batch 1).
+
+- 남은 차이: 검색 엔진 (Tavily vs serper, 둘 다 상위 5개 중 wikipedia), 페이지 시점 (현재 Wikipedia), User-Agent.
+- 공개 external 스크립트는 그대로 실행되지 않는다 (`questions[:10]`, `select_relevants(mode=...)` TypeError) ->
+  `ref/incorrect` 도 공개 코드 출력이 아닐 수 있음. workload 정의는 test_page_loader 규칙을 따름.
+- 결과는 `htmlp_` 접두로 s1 (raw_lines) 과 분리. s1 smoke 는 중단된 run 이며 전체 통과로 취급하지 않는다.
+- MODE B 의 external ~0.5s 는 snippet 입력 (`include_raw_content: false`) 결과라 이 실험 수치와 섞지 않는다.
+- 공통 코어 변경: `rag.crag_official.refinement.web_strips` 가 문서 metadata `official_strips` 를 그대로 사용 (없으면
+  기존 동작). 의존성: official extra 에 beautifulsoup4.
+- 서버 단계: `server/quick.sh` (pages-s1 -> diag -> smoke-sets -> smoke -> gate -> sets -> web -> pages -> estimate ->
+  high -> [low] -> report -> collect).
+
 ## 8. 파일
 
 ```
