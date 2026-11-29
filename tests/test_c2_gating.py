@@ -630,3 +630,21 @@ def test_html_p_mock_run_and_diag(tmp_path):
     summ = json.loads((dd / "summary.json").read_text(encoding="utf-8"))
     assert summ["raw_lines"]["pairs"]["mean"] == 18 and summ["html_p"]["pairs"]["mean"] == 6
     assert summ["page_status"]["empty_p"] == 12 and summ["quick_estimate_html_p"]
+
+
+def test_analyze_trace_on_mock(mock_run, tmp_path):
+    m = _load("analyze_trace")
+    _, run_dir = mock_run
+    d = m.main([str(run_dir), "--name", "t", "--out-root", str(tmp_path)])
+    t = json.loads((d / "trace.json").read_text(encoding="utf-8"))
+    for c in ("c1", "c4"):
+        cd = t["cells"][c]
+        assert set(cd["modes"]) == {"B", "C", "Cbn"}
+        work = {m_: v["system"]["n_forward_pairs_total"] for m_, v in cd["modes"].items()}
+        assert work["B"] == work["Cbn"]  # 같은 T5 일 (Cbn 은 판정 전 external 없음)
+        cb = cd["modes"]["Cbn"]["correct"]
+        assert cb["ext_forward_pairs"] == 0
+        # FIFO: queue 대기 = 그 구간에 실행된 다른 job 시간 합 (조금의 scheduling 오차 허용)
+        q = cd["modes"]["C"]["queue"]["hol"]
+        assert sum(q["ahead_sum"].values()) <= q["wait_sum"] + 1.0
+    assert (d / "requests.csv").exists() and (d / "trace_report.md").exists()
