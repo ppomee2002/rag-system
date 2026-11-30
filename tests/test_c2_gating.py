@@ -656,11 +656,19 @@ def test_sim_sched_on_mock(mock_run, tmp_path):
     sys.path.insert(0, str(ROOT / "experiments" / "c2_gating"))
     m = importlib.import_module("sim_sched")  # dataclass 는 sys.modules 등록 필요
     _, run_dir = mock_run
-    d = m.main([str(run_dir), "--name", "t", "--out-root", str(tmp_path)])
+    d = m.main([str(run_dir), "--name", "t", "--out-root", str(tmp_path), "--perms", "3"])
     s = json.loads((d / "sim.json").read_text(encoding="utf-8"))
     for c in ("c1", "c4"):
         cd = s["cells"][c]
-        assert len(cd["policies"]) == 3 * 9 * 2
+        assert len(cd["policies"]) == 1 + 3 * 9 * 2 + 3 * len(m.NEW_POLICIES)
+        P = cd["policies"]
+        for k in ("mean", "p95", "makespan"):  # sjf:o 는 기존 sjf 와 같은 정책
+            assert P["B/sjf:o+bypass"][k] == pytest.approx(P["B/sjf+bypass"][k])
+        assert P["B/measured"]["info"] == "Measured"
+        assert P["B/sjf+bypass"]["info"] == "Oracle" and P["B/age1:r+bypass"]["info"] == "Runtime"
+        assert all("goals" in v for v in P.values())
+        assert len(cd["perm"]) == 3 + len(m.NEW_POLICIES)
+        assert all(x["n"] == 3 for x in cd["perm"].values())
         for v in cd["validation"].values():  # FIFO 재현 (mock 은 ms 단위 thread 경합 오차 있음)
             assert abs(v["rel_err_mean"]) < 0.05
             assert v["per_request_mae_s"] < 0.1 * v["measured_mean"]

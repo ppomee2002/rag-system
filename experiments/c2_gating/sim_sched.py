@@ -34,6 +34,22 @@
   srpt            pair 경계 선점, 남은 실행 시간 최소
   +bypass         memo-only job (측정 n_forward == 0) 은 queue 를 거치지 않고 호출 thread 에서
                   측정 점유 시간 (토큰화) 만큼 걸려 끝남. 모든 정책과 조합.
+
+확장 정책 (`<family>[param]:<est>[+ac]`, bypass 공통 적용):
+  est = o (Oracle): job 의 실제 pair 시간 / 요청의 실제 미래 T5 작업을 안다.
+  est = r (Runtime): submit 시 알 수 있는 pair 수 + 지금까지 끝난 job 에서 배운 kind 별 pair 시간
+                     평균, 분기 (판정) 는 판정 뒤에만, 미래 작업은 끝난 job 의 kind 별 평균.
+  pair            남은 pair 수 최소 (비선점, Runtime)
+  sjf             남은 예상 시간 최소 (비선점). sjf:o == 기존 sjf
+  age{a}          aging: key = 남은 예상 시간 - a * 대기 시간 (a: 대기 1초당 상쇄되는 작업 초)
+  hrrn            (대기 + 남은) / 남은 최대 (파라미터 없는 aging)
+  cap{m}          대기 > W 인 job 을 먼저 (그들끼리 submit 순), 아니면 SJF.
+                  W = m * job 평균 T5 시간 (o: trace 전체 평균, r: 끝난 job 의 온라인 평균)
+  dag{b}          요청 단위: key = 요청의 남은 T5 작업 (queue/실행 중 + 분기별 미래 작업 기대값)
+                  - b * 요청 경과 시간. 판정 전 speculative external 은 뒤로.
+  +ac             Adaptive chunking: 실행 job 이 quantum (= ac_mult * switch 비용) 이상 돌았고
+                  queue 에 같은 정책 key 가 더 좋은 job 이 있을 때만 pair 경계에서 양보.
+                  chunk 크기 (pair) 는 job 의 pair 시간과 queue 상태에 따라 달라짐.
 """
 
 from __future__ import annotations
@@ -43,8 +59,11 @@ import csv
 import heapq
 import itertools
 import json
+import random
+import re
 import sys
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -65,6 +84,45 @@ BASE_POLICIES = (
     "sjf",
     "srpt",
 )
+# 파라미터는 log 간격 grid 로 trade-off 곡선 전체를 본다 (32문항에서 최적점 고르기 용도 아님)
+_FAMS = (
+    "sjf",
+    *(f"age{a}" for a in ("0.03", "0.1", "0.3", "1")),
+    "hrrn",
+    *(f"cap{m}" for m in ("10", "30", "100")),
+    *(f"dag{b}" for b in ("0", "0.03", "0.1", "0.3", "1")),
+)
+NEW_POLICIES = tuple(
+    f"{fam}:{e}{ac}"
+    for e in ("r", "o")
+    for fam in ("pair", *_FAMS)
+    if not (fam == "pair" and e == "o")
+    for ac in ("", "+ac")
+)
+
+
+def parse_policy(p: str) -> dict:
+    ac = p.endswith("+ac")
+    core = p[:-3] if ac else p
+    fam, _, est = core.partition(":")
+    m = re.fullmatch(r"([a-z_]+?)(\d+(?:\.\d+)?)?", fam)
+    if m is None:
+        raise ValueError(p)
+    return {
+        "fam": m.group(1),
+        "param": float(m.group(2)) if m.group(2) else None,
+        "est": est or None,
+        "ac": ac,
+        "legacy": not est,
+    }
+
+
+def info_class(p: str) -> str:
+    """정책이 쓰는 정보: Oracle (실제 작업 시간) / Runtime (런타임에 얻을 수 있는 정보만)."""
+    q = parse_policy(p.removesuffix("+bypass"))
+    if q["legacy"]:
+        return "Oracle" if q["fam"] in ("sjf", "srpt") else "Runtime"
+    return "Oracle" if q["est"] == "o" else "Runtime"
 
 
 # ---------------------------------------------------------------- trace -> spec
@@ -230,6 +288,7 @@ class SimJob:
     t_start: float | None = None
     t_end: float | None = None
     cancelled: bool = False
+    bypassed: bool = False
     wasted_s: float = 0.0
     service_s: float = 0.0
 
@@ -261,7 +320,7 @@ class ReqState:
 
 
 class Sim:
-    def __init__(self, specs, mode, c, policy, bypass, switch_s):
+    def __init__(self, specs, mode, c, policy, bypass, switch_s, ac_mult=10.0):
         self.specs, self.mode, self.c = specs, mode, c
         self.policy, self.bypass, self.switch_s = policy, bypass, switch_s
         self.ev: list = []
@@ -273,11 +332,29 @@ class Sim:
         self.done: list[ReqState] = []
         self.all_jobs: list[SimJob] = []
         self.busy = 0.0
+        self.n_preempt = 0
+        q = parse_policy(policy)
+        self.legacy, self.fam, self.param = q["legacy"], q["fam"], q["param"]
+        self.est, self.ac = q["est"], q["ac"]
         self.chunk = (
             int(policy[5:])
-            if policy.startswith("chunk")
-            else (int(policy[2:]) if policy.startswith("da") else 0)
+            if self.legacy and policy.startswith("chunk")
+            else (int(policy[2:]) if self.legacy and policy.startswith("da") else 0)
         )
+        self.quantum = ac_mult * switch_s
+        # Runtime 추정용 온라인 통계 (끝난 job / 판정만 사용)
+        self.pp = defaultdict(lambda: [0.0, 0])  # kind -> [pair 시간 합, pair 수]
+        self.svc = defaultdict(lambda: [0.0, 0])  # kind -> [job 당 T5 시간 합 (bypass=0), n]
+        self.qsvc = [0.0, 0]  # queue 를 거친 job 의 T5 시간
+        self.n_dec = self.n_need_int = self.n_need_ext = 0
+        # Oracle cap 용: trace 의 queue job 평균 T5 시간
+        qs = [
+            js.cpu_s
+            for s in specs
+            for js in (s.grading, s.internal, s.ext if s.action != "correct" else None)
+            if js is not None and not (bypass and js.memo_only)
+        ]
+        self.oracle_qmean = sum(qs) / len(qs) if qs else 0.0
 
     def at(self, t, fn, *args):
         heapq.heappush(self.ev, (t, next(self.seq), fn, args))
@@ -308,6 +385,9 @@ class Sim:
     def decide(self, rs: ReqState):
         rs.decided = True
         sp = rs.spec
+        self.n_dec += 1
+        self.n_need_int += rs.need_int
+        self.n_need_ext += rs.need_ext
         if not rs.need_ext:
             rs.chain_cancelled = True
             j = rs.ext_job
@@ -394,6 +474,7 @@ class Sim:
             j.cb = lambda rs_, job: cb(rs_)
         if self.bypass and spec.memo_only:
             j.t_start = self.now
+            j.bypassed = True
             self.at(self.now + spec.cpu_s, self.bypass_done, j)
             return
         self.queue.append(j)
@@ -403,9 +484,76 @@ class Sim:
     def bypass_done(self, j: SimJob):
         j.t_end = self.now
         j.service_s = j.spec.cpu_s
+        self.svc[j.spec.kind][1] += 1  # T5 시간 0 으로 기록 (기대 작업량에 반영)
         j.cb(j.req, j)
 
+    # ---------------------------------------------------- estimators
+    def pp_est(self, kind: str) -> float:
+        s, n = self.pp[kind]
+        if n:
+            return s / n
+        tot = [v for v in self.pp.values() if v[1]]
+        if tot:
+            return sum(v[0] for v in tot) / sum(v[1] for v in tot)
+        return 1.0  # 아직 관측 없음 -> pair 수 순서와 같음
+
+    def rem_est(self, j: SimJob) -> float:
+        left = j.spec.n_pairs - j.done_pairs
+        if self.fam == "pair":
+            return float(left)
+        if self.est == "o":
+            return left * j.spec.per_pair
+        return left * self.pp_est(j.spec.kind)
+
+    def wait_of(self, j: SimJob) -> float:
+        return max(0.0, self.now - j.t_submit - j.service_s)
+
+    def mean_svc(self, kind: str) -> float:
+        s, n = self.svc[kind]
+        return s / n if n else 0.0
+
+    def cost_o(self, js: JobSpec | None) -> float:
+        if js is None or (self.bypass and js.memo_only):
+            return 0.0
+        return js.cpu_s
+
+    def req_rem(self, rs: ReqState) -> float:
+        cur = sum(
+            self.rem_est(x)
+            for x in rs.jobs
+            if x.t_end is None and not x.cancelled and not x.bypassed
+        )
+        kinds = {x.spec.kind for x in rs.jobs}
+        sp = rs.spec
+        fut = 0.0
+        if self.est == "o":
+            if "grading" not in kinds:
+                fut += self.cost_o(sp.grading)
+            if rs.need_int and "internal_refine" not in kinds:
+                fut += self.cost_o(sp.internal)
+            if rs.need_ext and "external_refine" not in kinds:
+                fut += self.cost_o(sp.ext)
+            return cur + fut
+        if "grading" not in kinds:
+            fut += self.mean_svc("grading")
+        mi, me = self.mean_svc("internal_refine"), self.mean_svc("external_refine")
+        if rs.decided:
+            if rs.need_int and "internal_refine" not in kinds:
+                fut += mi
+            if rs.need_ext and "external_refine" not in kinds:
+                fut += me
+        else:  # 분기 미정: 지금까지 판정 분포로 기대값
+            n = self.n_dec
+            p_int = self.n_need_int / n if n else 0.5
+            p_ext = self.n_need_ext / n if n else 0.5
+            fut += p_int * mi
+            if "external_refine" not in kinds:
+                fut += p_ext * me
+        return cur + fut
+
     def key(self, j: SimJob):
+        if not self.legacy:
+            return self.key_new(j)
         p, k = self.policy, j.spec.kind
         if p == "internal_first":
             return (k != "internal_refine", j.enq, j.seq)
@@ -425,6 +573,42 @@ class Sim:
                 cls = 0 if (not rs.need_int or rs.int_done is not None) else 2
             return (cls, j.enq, j.seq)
         return (j.enq, j.seq)
+
+    def key_new(self, j: SimJob):
+        f, a = self.fam, self.param
+        if f in ("pair", "sjf"):
+            return (0, self.rem_est(j), j.enq, j.seq)
+        if f == "age":
+            return (0, self.rem_est(j) - a * self.wait_of(j), j.enq, j.seq)
+        if f == "hrrn":
+            r = max(self.rem_est(j), 1e-9)
+            return (0, -(self.wait_of(j) + r) / r, j.enq, j.seq)
+        if f == "cap":
+            if self.est == "o":
+                mq = self.oracle_qmean
+            else:
+                mq = self.qsvc[0] / self.qsvc[1] if self.qsvc[1] else float("inf")
+            if self.wait_of(j) >= a * mq:
+                return (0, j.t_submit, j.seq, 0)
+            return (1, self.rem_est(j), j.enq, j.seq)
+        if f == "dag":
+            rs = j.req
+            spec_ext = j.spec.kind == "external_refine" and not rs.decided
+            return (
+                int(spec_ext),
+                self.req_rem(rs) - a * (self.now - rs.t_admit),
+                j.enq,
+                j.seq,
+            )
+        raise ValueError(self.policy)
+
+    def better(self, kb, kj) -> bool:
+        """+ac 선점 조건. 시간 단위 key 는 quantum 이상 차이날 때만 (aging key 흔들림에 의한
+        thrash 방지 hysteresis)."""
+        if kb[0] != kj[0]:
+            return kb[0] < kj[0]
+        margin = 0.0 if self.fam in ("pair", "hrrn") else self.quantum
+        return kb[1] < kj[1] - margin
 
     def pick(self):
         if not self.queue:
@@ -451,8 +635,20 @@ class Sim:
         if j.done_pairs >= j.spec.n_pairs:
             j.t_end = self.now
             self.running = None
+            self.pp[j.spec.kind][0] += j.service_s
+            self.pp[j.spec.kind][1] += j.spec.n_pairs
+            self.svc[j.spec.kind][0] += j.service_s
+            self.svc[j.spec.kind][1] += 1
+            self.qsvc[0] += j.service_s
+            self.qsvc[1] += 1
             j.cb(j.req, j)
             return self.pick() if self.running is None else None
+        if self.ac and self.queue and j.pairs_since_pick * j.spec.per_pair >= self.quantum:
+            best = min(self.queue, key=self.key)
+            if self.better(self.key(best), self.key(j)):
+                self.n_preempt += 1
+                self.queue.append(j)
+                return self.pick()
         yield_now = self.policy == "srpt" or (
             self.chunk and j.spec.kind == "external_refine" and j.pairs_since_pick >= self.chunk
         )
@@ -489,6 +685,7 @@ class Sim:
             "t5_busy": self.busy,
             "wasted_t5_s": sum(j.wasted_s for j in js if j.cancelled),
             "n_cancel_running": sum(1 for j in js if j.cancelled and j.wasted_s > 0),
+            "n_preempt": self.n_preempt,
             "job_wait_max": {
                 k: max(
                     (
@@ -517,6 +714,7 @@ def metrics(res: dict, c: int) -> dict:
         "makespan": res["makespan"],
         "wasted_t5_s": res["wasted_t5_s"],
         "n_cancel_running": res["n_cancel_running"],
+        "n_preempt": res.get("n_preempt", 0),
         "job_wait_max": res["job_wait_max"],
     }
     for a in ACTS:
@@ -543,7 +741,123 @@ def paired_vs(res: dict, base: dict) -> dict:
             a: mean([dd for i, dd in zip(common, d, strict=True) if base["per"][i]["action"] == a])
             for a in ACTS
         },
+        "by_action_max_increase": {
+            a: max(
+                (dd for i, dd in zip(common, d, strict=True) if base["per"][i]["action"] == a),
+                default=None,
+            )
+            for a in ACTS
+        },
     }
+
+
+def worst_requests(res: dict, base: dict, k: int) -> list[dict]:
+    rows = []
+    for i, r in res["per"].items():
+        if i not in base["per"]:
+            continue
+        b = base["per"][i]["e2e"]
+        rows.append(
+            {
+                "index": i,
+                "action": r["action"],
+                "base_e2e": b,
+                "sim_e2e": r["e2e"],
+                "increase_s": r["e2e"] - b,
+                **{kk: vv for kk, vv in r.items() if kk.startswith("wait_")},
+            }
+        )
+    return sorted(rows, key=lambda x: -x["increase_s"])[:k]
+
+
+def measured_result(specs: list[ReqSpec], cell: dict) -> dict:
+    """측정 trace 자체를 sim 결과 형식으로 (B 실측 기준선)."""
+    return {
+        "per": {
+            s.index: {"action": s.action, "e2e": s.measured_e2e, "measured_e2e": s.measured_e2e}
+            for s in specs
+        },
+        "makespan": cell["summary"]["makespan_s"],
+        "t5_busy": None,
+        "wasted_t5_s": 0.0,
+        "n_cancel_running": 0,
+        "n_preempt": 0,
+        "job_wait_max": dict.fromkeys(("grading", "internal_refine", "external_refine")),
+    }
+
+
+# 목표 판정 기준 (결과를 보기 전에 고정, 32문항에 맞춰 조정하지 않음)
+GOAL_BRANCH_TOL = 0.05  # 분기별 평균이 B 실측 대비 5% 넘게 나빠지면 실패
+GOAL_THR_TOL = 0.98  # throughput 이 B+FIFO+bypass 의 98% 미만이면 실패
+
+
+def goals(v: dict, meas: dict, fb: dict) -> dict:
+    return {
+        "G1_mean": v["mean"] < fb["mean"],
+        "G2_p95": v["p95"] <= meas["p95"],
+        "G3_branch": all(
+            v[f"mean_{a}"] is None
+            or meas[f"mean_{a}"] is None
+            or v[f"mean_{a}"] <= meas[f"mean_{a}"] * (1 + GOAL_BRANCH_TOL)
+            for a in ACTS
+        ),
+        "G4_thr": v["throughput"] >= fb["throughput"] * GOAL_THR_TOL,
+    }
+
+
+def permute_specs(specs: list[ReqSpec], rng: random.Random) -> list[ReqSpec]:
+    """admission 순서만 섞음. 초기 c 개의 시작 시각은 위치별 측정값을 그대로 쓴다."""
+    order = specs[:]
+    rng.shuffle(order)
+    t0 = [s.t_start for s in specs]
+    return [replace(s, order=k, t_start=t0[k]) for k, s in enumerate(order)]
+
+
+def perm_study(specs, c, pols, sw, n_perm, seed, ac_mult) -> dict:
+    """B mode, 순서 무작위화 n_perm 번. 기준: 같은 순열의 B/fifo (bypass 없음, 실측 대용) 와
+    B/fifo+bypass, B/sjf+bypass."""
+    rng = random.Random(seed)
+    acc: dict = defaultdict(list)
+    for _ in range(n_perm):
+        ps = permute_specs(specs, rng)
+        r = {"fifo": metrics(Sim(ps, "B", c, "fifo", False, sw, ac_mult).run(), c)}
+        for p in ("fifo", "sjf", *pols):
+            r[p + "+bypass"] = metrics(Sim(ps, "B", c, p, True, sw, ac_mult).run(), c)
+        b0, fb, sb = r["fifo"], r["fifo+bypass"], r["sjf+bypass"]
+        for k, v in r.items():
+            g = goals(v, b0, fb)
+            acc[k].append(
+                {
+                    "mean_vs_fb": v["mean"] / fb["mean"] - 1,
+                    "mean_vs_sb": v["mean"] / sb["mean"] - 1,
+                    "p95_vs_b0": v["p95"] / b0["p95"] - 1,
+                    "p95_vs_fb": v["p95"] / fb["p95"] - 1,
+                    "thr_vs_fb": v["throughput"] / fb["throughput"] - 1,
+                    "worst_branch_vs_b0": max(
+                        v[f"mean_{a}"] / b0[f"mean_{a}"] - 1
+                        for a in ACTS
+                        if v[f"mean_{a}"] is not None and b0[f"mean_{a}"]
+                    ),
+                    "all_goals": all(g.values()),
+                }
+            )
+    out = {}
+    for k, xs in acc.items():
+        d = {"n": len(xs), "pass_rate": sum(x["all_goals"] for x in xs) / len(xs)}
+        for m in (
+            "mean_vs_fb",
+            "mean_vs_sb",
+            "p95_vs_b0",
+            "p95_vs_fb",
+            "thr_vs_fb",
+            "worst_branch_vs_b0",
+        ):
+            ys = [x[m] for x in xs]
+            d[m] = {"p10": pct(ys, 0.1), "p50": pct(ys, 0.5), "p90": pct(ys, 0.9)}
+        d["win_mean_vs_fb"] = sum(x["mean_vs_fb"] < 0 for x in xs) / len(xs)
+        d["p95_not_worse_vs_b0"] = sum(x["p95_vs_b0"] <= 0 for x in xs) / len(xs)
+        out[k] = d
+    return out
 
 
 def validation(specs: list[ReqSpec], res: dict, cell: dict) -> dict:
@@ -632,6 +946,11 @@ def render(name: str, data: dict) -> str:
             "|" + "---|" * 14,
         ]
         for key, v in cd["policies"].items():
+            if (
+                key == "B/measured"
+                or not parse_policy(key.split("/", 1)[1].removesuffix("+bypass"))["legacy"]
+            ):
+                continue
             p = v["vs_B_bypass"]
             ci = p["ci95"]
             L.append(
@@ -643,7 +962,115 @@ def render(name: str, data: dict) -> str:
                 f"{f(v['job_wait_max']['external_refine'])} | {f(v['wasted_t5_s'])} |"
             )
         L.append("")
+        L += render_extended(cd, data)
     return "\n".join(L)
+
+
+def _pc(x):
+    return "-" if x is None else f"{100 * x:+.1f}%"
+
+
+def _rel(a, b):
+    return None if a is None or not b else a / b - 1
+
+
+def render_extended(cd: dict, data: dict) -> list[str]:
+    P = cd["policies"]
+    need = ("B/measured", "B/fifo+bypass", "B/sjf+bypass")
+    if not all(k in P for k in need):
+        return []
+    meas, fb, sb = (P[k] for k in need)
+    L = [
+        "## 확장 정책 비교 (B mode, memo bypass 공통) — 시뮬레이션",
+        "",
+        "기준선 3개: **B 실측** (trace 측정값), **B+FIFO+bypass**, **B+SJF+bypass** "
+        "(SJF 는 Oracle).",
+        "정보: Oracle = 실제 pair 시간·미래 작업을 앎 (상한 참고용, 구현 불가) / "
+        "Runtime = submit 시 "
+        "pair 수 + 끝난 job 에서 배운 평균만 사용.",
+        f"목표 판정 (사전 고정): G1 mean < FIFO+bp, G2 P95 ≤ B 실측, G3 모든 분기 평균 ≤ B 실측 × "
+        f"{1 + GOAL_BRANCH_TOL:.2f}, G4 thr ≥ FIFO+bp × {GOAL_THR_TOL:.2f}. "
+        f"+ac quantum = {data['ac_mult']:g} × switch 비용.",
+        "",
+        "| 정책 | 정보 | mean | P50 | P95 | max | thr | correct | ambiguous | incorrect | "
+        "Δmean vs 실측 | ΔP95 vs 실측 | Δmean vs FIFO+bp | Δmean vs SJF+bp | ΔP95 vs SJF+bp | "
+        "10%+ 악화 (vs 실측) | 최대 증가 s (vs 실측) | 분기별 최대 증가 s c/a/i | 선점 | G1-4 |",
+        "|" + "---|" * 20,
+    ]
+    order = ["B/measured", "B/fifo", "B/fifo+bypass", "B/sjf+bypass", "B/srpt+bypass"]
+    rest = [k for k in P if k.startswith("B/") and k not in order]
+    new = [k for k in rest if not parse_policy(k[2:].removesuffix("+bypass"))["legacy"]]
+    new.sort(key=lambda k: (P[k]["info"] != "Runtime", k))
+    for key in [k for k in order if k in P] + new:
+        v = P[key]
+        vm = v["vs_B_measured"]
+        g = v.get("goals") or {}
+        gs = "".join("✓" if g.get(x) else "✗" for x in ("G1_mean", "G2_p95", "G3_branch", "G4_thr"))
+        bam = vm["by_action_max_increase"]
+        L.append(
+            f"| {key[2:]} | {v['info']} | {f(v['mean'])} | {f(v['p50'])} | {f(v['p95'])} | "
+            f"{f(v['max'])} | {f(v['throughput'], 4)} | {f(v['mean_correct'])} | "
+            f"{f(v['mean_ambiguous'])} | {f(v['mean_incorrect'])} | "
+            f"{_pc(_rel(v['mean'], meas['mean']))} | {_pc(_rel(v['p95'], meas['p95']))} | "
+            f"{_pc(_rel(v['mean'], fb['mean']))} | {_pc(_rel(v['mean'], sb['mean']))} | "
+            f"{_pc(_rel(v['p95'], sb['p95']))} | {vm['n_worse_10pct']} | "
+            f"{f(vm['max_increase_s'])} | {'/'.join(f(bam[a]) for a in ACTS)} | "
+            f"{v['n_preempt']} | {gs} |"
+        )
+    L.append("")
+    if cd.get("sjf_worst"):
+        L += [
+            "### B+SJF+bypass 에서 가장 많이 늦어진 요청 (vs B 실측)",
+            "",
+            "| index | 분기 | 실측 E2E | sim E2E | 증가 s | grading 대기 | internal 대기 | "
+            "external 대기 |",
+            "|" + "---|" * 8,
+        ]
+        for r in cd["sjf_worst"]:
+            L.append(
+                f"| {r['index']} | {r['action']} | {f(r['base_e2e'])} | {f(r['sim_e2e'])} | "
+                f"{f(r['increase_s'])} | {f(r.get('wait_grading'))} | "
+                f"{f(r.get('wait_internal_refine'))} | {f(r.get('wait_external_refine'))} |"
+            )
+        L.append("")
+    pm = cd.get("perm")
+    if pm:
+        n = next(iter(pm.values()))["n"]
+        L += [
+            f"### 견고성: admission 순서 무작위 {n}회 (B, 시뮬레이션)",
+            "",
+            "실측은 순서가 하나뿐이라, 순열마다 **sim B/fifo (bypass 없음)** 를 "
+            "실측 대용 기준으로 쓴다 "
+            "(위 검증 표의 FIFO 재현 오차 참고). 값은 순열 분포의 p50 [p10, p90].",
+            "",
+            "| 정책 | 정보 | Δmean vs FIFO+bp | Δmean vs SJF+bp | ΔP95 vs B(sim) | "
+            "ΔP95 vs FIFO+bp | 최악 분기 Δ vs B(sim) | Δthr vs FIFO+bp | mean 개선 비율 | "
+            "P95 비악화 비율 | G1-4 통과 비율 |",
+            "|" + "---|" * 11,
+        ]
+
+        def q(d):
+            return f"{_pc(d['p50'])} [{_pc(d['p10'])}, {_pc(d['p90'])}]"
+
+        keys = ["fifo", "fifo+bypass", "sjf+bypass"] + sorted(
+            (k for k in pm if k not in ("fifo", "fifo+bypass", "sjf+bypass")),
+            key=lambda k: (info_class(k) != "Runtime", k),
+        )
+        for k in keys:
+            d = pm[k]
+            L.append(
+                f"| {k} | {info_class(k)} | {q(d['mean_vs_fb'])} | {q(d['mean_vs_sb'])} | "
+                f"{q(d['p95_vs_b0'])} | {q(d['p95_vs_fb'])} | {q(d['worst_branch_vs_b0'])} | "
+                f"{q(d['thr_vs_fb'])} | {100 * d['win_mean_vs_fb']:.0f}% | "
+                f"{100 * d['p95_not_worse_vs_b0']:.0f}% | {100 * d['pass_rate']:.0f}% |"
+            )
+        L.append("")
+    L += [
+        "> 32문항 탐색용. 파라미터 (a, m, b, quantum) 는 이 표로 고르지 않는다 — 후보는 파라미터 "
+        "변화에 둔감한 family 로만 좁히고, 확정은 별도 split / 다른 concurrency trace 에서.",
+        "",
+    ]
+    return L
 
 
 def main(argv=None) -> Path:
@@ -652,13 +1079,29 @@ def main(argv=None) -> Path:
     ap.add_argument("--name", required=True)
     ap.add_argument("--policies", default=",".join(BASE_POLICIES))
     ap.add_argument(
+        "--new-policies",
+        default=",".join(NEW_POLICIES),
+        help="확장 정책 (bypass 만 적용). 빈 문자열이면 생략",
+    )
+    ap.add_argument(
         "--switch-s", type=float, default=None, help="job 전환 비용 (기본: trace 측정 중앙값)"
     )
+    ap.add_argument(
+        "--ac-mult", type=float, default=10.0, help="+ac quantum = ac_mult * switch 비용"
+    )
+    ap.add_argument("--perms", type=int, default=50, help="admission 순서 무작위화 횟수 (B)")
+    ap.add_argument("--perm-seed", type=int, default=0)
     ap.add_argument("--out-root", default=str(ROOT / "results" / "c2_gating" / "analysis"))
     a = ap.parse_args(argv)
     cells = load_cells(a.runs)
     pols = a.policies.split(",")
-    data: dict = {"runs": a.runs, "cells": {}}
+    new_pols = [p for p in a.new_policies.split(",") if p]
+    data: dict = {
+        "runs": a.runs,
+        "ac_mult": a.ac_mult,
+        "goal_tolerances": {"branch": GOAL_BRANCH_TOL, "thr": GOAL_THR_TOL},
+        "cells": {},
+    }
     csv_rows = []
     for c in sorted({c for _, c in cells}):
         cd: dict = {"validation": {}, "spec_info": {}, "memo_census": {}, "policies": {}}
@@ -671,21 +1114,40 @@ def main(argv=None) -> Path:
             sw = info["switch_gap_s"] if a.switch_s is None else a.switch_s
             cd["spec_info"][m] = info
             cd["memo_census"][m] = memo_census(cell)
+            if m == "B":
+                raw["B/measured"] = measured_result(specs, cell)
             for p in pols:
                 for bp in (False, True):
                     key = f"{m}/{p}{'+bypass' if bp else ''}"
-                    raw[key] = Sim(specs, m, c, p, bp, sw).run()
+                    raw[key] = Sim(specs, m, c, p, bp, sw, a.ac_mult).run()
+            for p in new_pols:
+                raw[f"{m}/{p}+bypass"] = Sim(specs, m, c, p, True, sw, a.ac_mult).run()
             cd["validation"][m] = validation(specs, raw[f"{m}/fifo"], cell)
+            if m == "B" and a.perms > 0 and "sjf" in pols and "fifo" in pols:
+                cd["perm"] = perm_study(specs, c, new_pols, sw, a.perms, a.perm_seed, a.ac_mult)
         base = raw.get("B/fifo+bypass")
+        bases = {
+            "vs_B_measured": raw.get("B/measured"),
+            "vs_B_sjf_bypass": raw.get("B/sjf+bypass"),
+        }
         for key, res in raw.items():
             v = metrics(res, c)
+            v["info"] = "Measured" if key == "B/measured" else info_class(key.split("/", 1)[1])
             v["vs_B_bypass"] = paired_vs(res, base) if base else None
             v["vs_B_fifo"] = paired_vs(res, raw["B/fifo"]) if "B/fifo" in raw else None
+            for bk, b in bases.items():
+                v[bk] = paired_vs(res, b) if b else None
             fifo_same = raw.get(key.split("/")[0] + "/fifo")
             v["vs_same_mode_fifo"] = paired_vs(res, fifo_same) if fifo_same else None
             cd["policies"][key] = v
             for i, r in res["per"].items():
                 csv_rows.append({"concurrency": c, "sim": key, "index": i, **r})
+        if "B/measured" in cd["policies"] and base:
+            meas, fb = cd["policies"]["B/measured"], cd["policies"]["B/fifo+bypass"]
+            for v in cd["policies"].values():
+                v["goals"] = goals(v, meas, fb)
+            if "B/sjf+bypass" in raw:
+                cd["sjf_worst"] = worst_requests(raw["B/sjf+bypass"], raw["B/measured"], 8)
         data["cells"][f"c{c}"] = cd
     d = Path(a.out_root) / a.name
     d.mkdir(parents=True, exist_ok=False)
