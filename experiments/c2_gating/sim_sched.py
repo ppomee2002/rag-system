@@ -308,6 +308,9 @@ class ReqState:
     chain_cancelled: bool = False
     ext_job: SimJob | None = None
     t_end: float | None = None
+    t_grade_submit: float | None = None
+    t_decide: float | None = None
+    t_gen_start: float | None = None
     jobs: list = field(default_factory=list)
 
     @property
@@ -384,6 +387,7 @@ class Sim:
 
     def decide(self, rs: ReqState):
         rs.decided = True
+        rs.t_decide = self.now
         sp = rs.spec
         self.n_dec += 1
         self.n_need_int += rs.need_int
@@ -453,7 +457,8 @@ class Sim:
                 return
             ends.append(rs.ext_done)
         t_ready = max([self.now, *ends])
-        rs.t_end = t_ready + rs.spec.o_ready + rs.spec.gen
+        rs.t_gen_start = t_ready + rs.spec.o_ready
+        rs.t_end = rs.t_gen_start + rs.spec.gen
         self.at(rs.t_end, self.finish, rs)
 
     def finish(self, rs: ReqState):
@@ -472,6 +477,7 @@ class Sim:
             rs.ext_job = j
         if spec.kind == "grading":
             j.cb = lambda rs_, job: cb(rs_)
+            rs.t_grade_submit = self.now
         if self.bypass and spec.memo_only:
             j.t_start = self.now
             j.bypassed = True
@@ -675,6 +681,10 @@ class Sim:
                 "action": sp.action,
                 "e2e": rs.t_end - rs.t_admit,
                 "measured_e2e": sp.measured_e2e,
+                # quick_report.components 와 같은 정의: grading = 판정 - grading submit,
+                # wait_correction = generation 시작 - 판정
+                "grading_wall": rs.t_decide - rs.t_grade_submit,
+                "wait_correction": rs.t_gen_start - rs.t_decide,
                 **{f"wait_{k}": v for k, v in wait.items()},
             }
         makespan = max(rs.t_end for rs in self.done)

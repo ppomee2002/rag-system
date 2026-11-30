@@ -25,6 +25,13 @@ Memo (선택, 기본 off): 같은 요청 안에서 **입력 텐서 (input_ids, p
 
 요청 간 batching (다른 팀원 실험) 은 `BatchPolicy` 를 바꿔 끼운다. 기본 `PerJobFIFO` 는 job 하나를
 끝까지 처리한 뒤 다음 job (FIFO) 으로 간다.
+
+Host profile (선택, 기본 off: `runner.profile = None`): runner.profile 에 list 를 넣으면
+encode / forward 호출마다 wall (perf_counter) 과 호출 thread 의 CPU 시간 (thread_time) 을
+기록한다. forward 는 launch (텐서 생성 + H2D + model 호출, 비동기 kernel 제출) / sync
+(cuda.synchronize 대기) / post (D2H + tolist) 로 나눈다. 연산 순서·값은 profile 유무와 같다.
+  ("enc", t0, wall, cpu)
+  ("fwd", t0, launch_wall, launch_cpu, sync_wall, post_wall, n_pairs)
 """
 
 from __future__ import annotations
@@ -76,15 +83,25 @@ class T5PairRunner:
     def __init__(self, backend):
         self.backend = backend
         self.torch = backend.torch
+        self.profile: list | None = None  # host profile (기본 off, 모듈 docstring)
 
     def encode(self, text: str, truncation: bool) -> Encoded:
+        prof = self.profile
+        if prof is not None:
+            t0, c0 = time.perf_counter(), time.thread_time()
         enc = self.backend.tokenizer(
             [text], padding="max_length", truncation=truncation, max_length=self.backend.max_length
         )
         ids = tuple(int(x) for x in enc["input_ids"][0])
-        return Encoded(text, ids, int(sum(enc["attention_mask"][0])))
+        e = Encoded(text, ids, int(sum(enc["attention_mask"][0])))
+        if prof is not None:
+            prof.append(("enc", t0, time.perf_counter() - t0, time.thread_time() - c0))
+        return e
 
     def forward(self, batch: list[Encoded]) -> list[float]:
+        prof = self.profile
+        if prof is not None:
+            t0, c0 = time.perf_counter(), time.thread_time()
         torch = self.torch
         dev = self.backend.device
         ids = torch.tensor([list(e.ids) for e in batch], dtype=torch.long)
@@ -94,9 +111,18 @@ class T5PairRunner:
         )
         with torch.no_grad():
             out = self.backend.model(ids.to(dev), attention_mask=mask.to(dev))
+        if prof is not None:
+            t1, c1 = time.perf_counter(), time.thread_time()
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
-        return out["logits"].float().cpu().reshape(-1).tolist()
+        if prof is not None:
+            t2 = time.perf_counter()
+        res = out["logits"].float().cpu().reshape(-1).tolist()
+        if prof is not None:
+            prof.append(
+                ("fwd", t0, t1 - t0, c1 - c0, t2 - t1, time.perf_counter() - t2, len(batch))
+            )
+        return res
 
     def describe(self) -> dict[str, Any]:
         return {"runner": self.name, **self.backend.describe()}
@@ -122,8 +148,17 @@ class MockPairRunner:
         self.max_length = max_length
         self.sleep = sleep
         self.n_forward_pairs = 0
+        self.profile: list | None = None  # T5PairRunner 와 같은 형식 (sync/post 는 0)
 
     def encode(self, text: str, truncation: bool) -> Encoded:
+        if self.profile is not None:
+            t0, c0 = time.perf_counter(), time.thread_time()
+            e = self._encode(text, truncation)
+            self.profile.append(("enc", t0, time.perf_counter() - t0, time.thread_time() - c0))
+            return e
+        return self._encode(text, truncation)
+
+    def _encode(self, text: str, truncation: bool) -> Encoded:
         toks = [int(hashlib.md5(w.encode()).hexdigest()[:6], 16) for w in text.split()] + [1]
         if truncation and len(toks) > self.max_length:
             toks = toks[: self.max_length - 1] + [1]
@@ -133,9 +168,17 @@ class MockPairRunner:
         return Encoded(text, tuple(toks), n)
 
     def forward(self, batch: list[Encoded]) -> list[float]:
+        prof = self.profile
+        if prof is not None:
+            t0, c0 = time.perf_counter(), time.thread_time()
         self.sleep(self.seconds_per_batch + self.seconds_per_pair * len(batch))
         self.n_forward_pairs += len(batch)
-        return [float(self.fn(e.text)) for e in batch]
+        res = [float(self.fn(e.text)) for e in batch]
+        if prof is not None:
+            prof.append(
+                ("fwd", t0, time.perf_counter() - t0, time.thread_time() - c0, 0.0, 0.0, len(batch))
+            )
+        return res
 
     def describe(self) -> dict[str, Any]:
         return {

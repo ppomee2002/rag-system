@@ -135,6 +135,18 @@ s1 smoke (raw_lines) 에서 Ambiguous/Incorrect 요청당 external pairs 113~2,5
 - 서버 단계: `server/quick.sh` (pages-s1 -> diag -> smoke-sets -> smoke -> gate -> sets -> web -> pages -> estimate ->
   high -> [low] -> report -> collect).
 
+## 7c. 후속 분석 도구 (2026-11-30, 모두 CPU 분석 또는 기본 off 옵션)
+
+| 도구 | 목적 | 비고 |
+|---|---|---|
+| `sim_whatif.py` (P4) | GPU 경합 제거 **가정** 시뮬레이션: 시나리오 grading / t5_all (B 도 빨라짐) / t5_all+vllm x 제거율 0~100%, DAG 재계산, GPU 효과 vs scheduling 효과 분해 | 조건부 추정. 측정 아님. r=0 = 기존 sim_sched 결과와 동일 (테스트). scheduling 비교군 (기본 fifo / fifo+bypass / sjf+bypass) 은 분해용 탐색 대상이며 최종 정책 아님 (sim2: 확장 정책 모두 B 실측 대비 P95 개선 실패) |
+| `compare_evidence.py` (P1) | 저자 evidence (Controlled Replay) vs Runtime evidence (Runtime E2E) 정확도·분기별·불일치 사례 | 검색 출처 (cached_replay) 표시. live 검색은 미구현 (P2 보류) |
+| `server/placement.sh` + `compare_placement.py` (P3/P5) | GPU 3장 서버에서 공유 (T5=GPU1) / 분리 (T5=GPU2) 교차 반복, 2x3 효과·교호작용, H1~H4, host 병목 분해, 1k 요청 비용 (할당 vs 사용) | `quick.sh` 기본값 그대로 (`T5_GPU`, `RUN_SUFFIX`, `C2_EXTRA_ARGS` 는 선택) |
+| `t5_service.profile_host`, `run.host_sample_ms` | T5 worker encode/forward 의 wall·thread CPU·launch/sync 분리, host CPU·run queue·swap·vLLM CPU | 기본 off (꺼져 있으면 기존 코드 경로와 같음, 공유 코어 `rag.crag_official.t5_service` 의 선택적 hook). 켜도 점수 동일 (테스트). 원인 귀속 (GIL / CPU / GPU 경합) 은 측정 지표에 따른 **추정** |
+| `--placement-label` / run_meta `placement` | T5·vLLM 물리 GPU, shared/separated 판정, topology, compute apps | 라벨이 판정과 다르면 실행 거부 |
+
+MPS 는 다른 사용자 GPU 에 영향을 줄 수 있어 실행하지 않는다 (관리자 권한 필요, 검증 절차는 별도 보고).
+
 ## 8. 파일
 
 ```

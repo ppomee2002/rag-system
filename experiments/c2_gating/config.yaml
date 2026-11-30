@@ -17,6 +17,7 @@ t5_service:                     # B / C / Cbn 공통 (한 run 안의 모든 조�
   batch_size: 1                 # 1 = 공식
   memo: false                   # check_memo.py + memo_verify smoke 통과 후에만 true (세 조건 동시에)
   memo_verify: false            # memo hit 도 다시 계산해 비트 비교 (검증 run 전용)
+  profile_host: false           # T5 worker encode/forward 별 wall·thread CPU·launch/sync 기록 (t5_profile.jsonl). 값은 같음
 
 gating:
   experiment_mode: controlled_replay
@@ -43,6 +44,7 @@ web:
 run:
   warmup_queries: 3             # 조건마다 측정 전 순차 실행 (측정 집합 밖 질문)
   gpu_sample_ms: 200            # nvidia-smi 샘플 간격 (0 이면 끔)
+  host_sample_ms: 0             # /proc host CPU·run queue·swap·vLLM CPU 샘플 (host.csv, Linux). 0 이면 끔
   chain_join_timeout_s: 120
   allow_web_miss: false
 

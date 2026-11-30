@@ -18,6 +18,11 @@ experiments/c2_gating/config.yaml + --overlay + --set. MODE A 설정의 llm 블�
   (controlled_replay 와 runtime_e2e 는 폴더부터 분리한다)
   config.yaml, run_meta.json, plan.json, summary.json
   conds/<NN>_<mode>_c<k>_r<rep>/{queries,t5_jobs,chains,gpu}.jsonl + summary.json
+  (선택) t5_profile.jsonl  t5_service.profile_host=true: T5 worker 의 encode / forward 호출별
+         wall·thread CPU·launch/sync 분리 (기본 off)
+  (선택) host.csv          run.host_sample_ms>0: host CPU·run queue·swap·vLLM 프로세스 CPU (기본
+  off)
+run_meta.json 의 placement: T5 / vLLM 물리 GPU, shared / separated 판정, topology, host 사양.
 """
 
 from __future__ import annotations
@@ -34,7 +39,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from c2_components import GpuSampler, build_engine, build_runner  # noqa: E402
+from c2_components import (  # noqa: E402
+    GpuSampler,
+    HostSampler,
+    build_engine,
+    build_runner,
+    placement_info,
+)
 from c2_data import (  # noqa: E402
     load_items,
     reference_actions,
@@ -124,11 +135,16 @@ def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir:
     service.idle(60)
     n_warm_jobs, n_warm_chains = len(service.jobs), len(pipe.all_chains)
 
+    profile_on = bool(t5c.get("profile_host", False)) and hasattr(runner, "profile")
+    if profile_on:
+        runner.profile = []  # warmup 이후만
     gpu = GpuSampler(d / "gpu.csv", cfg["run"].get("gpu_sample_ms", 200)).start()
     rows: list[dict] = []
     lock = threading.Lock()
     it = iter(order)
     t0 = time.perf_counter()
+    t0_unix = time.time()  # gpu.csv (nvidia-smi 시각) 를 job 시각에 맞추기 위한 기준
+    host = HostSampler(d / "host.csv", int(cfg["run"].get("host_sample_ms", 0) or 0), t0).start()
 
     def worker():
         while True:
@@ -150,6 +166,27 @@ def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir:
         w.join()
     makespan = time.perf_counter() - t0
     gpu_stats = gpu.stop()
+    host_stats = host.stop()
+    prof_stats = None
+    if profile_on:
+        events, runner.profile = runner.profile, None
+        pw = JsonlWriter(d / "t5_profile.jsonl")
+        for e in events:
+            if e[0] == "enc":
+                pw.write({"ev": "enc", "t": e[1] - t0, "wall": e[2], "cpu": e[3]})
+            else:
+                pw.write(
+                    {
+                        "ev": "fwd",
+                        "t": e[1] - t0,
+                        "launch_wall": e[2],
+                        "launch_cpu": e[3],
+                        "sync_wall": e[4],
+                        "post_wall": e[5],
+                        "n_pairs": e[6],
+                    }
+                )
+        prof_stats = {"n_events": len(events)}
 
     # ---- 누수 점검: 남은 chain (버린 rewrite 등) 을 기다린 뒤 queue / 실행 / memo
     joined = all(c.join(cfg["run"].get("chain_join_timeout_s", 120)) for c in pipe.all_chains)
@@ -200,7 +237,12 @@ def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir:
         t5_max_queue_len=service.max_queue_len,
         web=web.stats(),
         engine_max_active=getattr(engine, "max_active", None),
+        t0_unix=t0_unix,
     )
+    if host_stats is not None:
+        summ["host"] = host_stats
+    if prof_stats is not None:
+        summ["t5_host_profile"] = prof_stats
     write_new(d / "summary.json", json.dumps(summ, indent=2, ensure_ascii=False, default=str))
     return {"summary": summ, "rows": rows}
 
@@ -257,6 +299,12 @@ def main(argv=None):
     ap.add_argument("--output-dir", default="results")
     ap.add_argument(
         "--vllm-launch-meta", default=None, help="launch_vllm.py 의 *_launch.json (서빙 설정 기록)"
+    )
+    ap.add_argument(
+        "--placement-label",
+        default=None,
+        choices=["shared", "separated"],
+        help="GPU 배치 이름 (run_meta.placement 에 기록, CUDA_VISIBLE_DEVICES 판정과 다르면 실패)",
     )
     a = ap.parse_args(argv)
     from dotenv import load_dotenv
@@ -320,6 +368,13 @@ def main(argv=None):
             random.Random(seed * 7919 + rep).shuffle(o)
         orders[rep] = o
 
+    placement = placement_info(vllm_launch_view(a.vllm_launch_meta), a.placement_label)
+    if a.placement_label and placement["label_matches_derived"] is False:
+        raise SystemExit(
+            f"--placement-label {a.placement_label} != 판정 {placement['placement_derived']} "
+            f"(T5 {placement['t5_cuda_visible_devices']}, "
+            f"vLLM {placement['vllm_cuda_visible_devices']})"
+        )
     runner = build_runner(cfg)
     engine = build_engine(cfg)
     emode = cfg["gating"]["experiment_mode"]
@@ -344,6 +399,7 @@ def main(argv=None):
                 "web": web.describe(),
                 "t5_runner": runner.describe(),
                 "vllm_launch": vllm_launch_view(a.vllm_launch_meta),
+                "placement": placement,
                 "warmup_indices": warmup,
             },
         ),

@@ -25,7 +25,9 @@ HIGH_N=${HIGH_N:-64}
 MODE_A_CONFIG=experiments/official_crag/configs/mode_a_llama2_7b_tp2.yaml
 SCORES=results/official_crag/mode_a/score/20261126_072612
 CRAG_PREDS=results/official_crag/mode_a/generate_crag/20261127_023204
-T5_GPU=1
+T5_GPU=${T5_GPU:-1}              # T5 물리 GPU (공유 = vLLM 과 같은 GPU, 분리 = 다른 GPU)
+RUN_SUFFIX=${RUN_SUFFIX:-}        # quick run id 접미사 (배치·반복 분리, 기본 없음 = 기존 id)
+C2_EXTRA_ARGS=${C2_EXTRA_ARGS:-}  # run.py 추가 인자 (예: --placement-label separated --set ...)
 D=experiments/c2_gating
 X=(uv run --extra crag --extra official python)
 OVER=$D/configs/html_p.yaml
@@ -40,8 +42,8 @@ SMOKE_SET=results/c2_gating/workload_sets/htmlp_s1_quick/q6.txt
 SMOKE_RUN=results/c2_gating/controlled_replay/smoke/htmlp_s1_smoke
 QS=results/c2_gating/workload_sets/htmlp_${TAG}_quick
 QUICK=results/c2_gating/controlled_replay/quick
-HIGH_ID=htmlp_${TAG}_c16_q${HIGH_N}
-LOW_ID=htmlp_${TAG}_c1_q20
+HIGH_ID=htmlp_${TAG}_c16_q${HIGH_N}${RUN_SUFFIX}
+LOW_ID=htmlp_${TAG}_c1_q20${RUN_SUFFIX}
 
 need_env() {
   local miss=0
@@ -78,7 +80,7 @@ run_c2() {  # $1 purpose  $2 run_id  $3 indices  $4 concurrency  $5.. 추가 인
     --reference-scores $SCORES --reference-preds $CRAG_PREDS --answers "$(answers)" \
     $(web_args) --indices-file "$idx" --purpose "$purpose" --run-id "$rid" \
     --modes B,C,Cbn --concurrency "$conc" --repeats 1 --order shuffled --vllm-launch-meta "$L" \
-    --set t5_service.memo=true "$@"
+    --set t5_service.memo=true $C2_EXTRA_ARGS "$@"
   uv run python $D/smoke_check.py "results/c2_gating/controlled_replay/$purpose/$rid" || true
 }
 
