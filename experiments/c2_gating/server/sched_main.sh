@@ -10,8 +10,10 @@
 #              dag_bypass   Runtime DAG (alpha 0.1) + bypass
 #            같은 RUN_TAG 로 다시 실행하면 PASS 한 run 은 건너뛰고 다음부터 (미완료 폴더는 중단)
 #   report   arrival_report (기준 fifo_bypass) -> results/c2_gating/analysis/htmlp_q1_sched_<TAG>_fa1_*
+#   analyze  CPU 진단 (analyze_fa.py): T5 forward/점유/대기, critical path, 중첩, 최악 요청, 순서,
+#            분기별·paired, 품질, FixedArrivalSim 재실행 vs 실측 -> analysis/htmlp_q1_sched_<TAG>_fa1_diag_*
 #   status   run 별 판정 상태
-#   collect  공유용 작은 파일 묶기 (summary / sched_check / run_meta / plan / report)
+#   collect  공유용 작은 파일 묶기 (summary / sched_check / run_meta / plan / report / analyze 결과)
 # 한 run ≈ warmup + 도착 span 294s + 꼬리 (수 분). 5 run 은 tmux 안에서 실행 권장.
 # 판정 (check_sched.py): 오류 0·32 요청, 누수, 선행조건, Correct external 0, 정책·bypass 기록, bypass job 성질,
 #   fifo run 과 판정·score·evidence·prompt 일치, 예정 순서·시각 = arrival 파일, admission delay <= ADM_MAX,
@@ -24,6 +26,7 @@ SCALE=1
 NAMES=(fifo fifo_bypass sjf_bypass hrrn_bypass dag_bypass)
 rid_of() { echo "htmlp_q1_sched_${RUN_TAG}_fa${SCALE}_$1"; }
 BASE_RD=$FA_DIR/$(rid_of fifo)
+TRACE=results/c2_gating/controlled_replay/quick/htmlp_q1_c16_q32  # arrival 을 뽑은 B/c16 trace
 
 args_of() {  # <name> -> "<policy> <bypass 0|1>"
   case $1 in
@@ -68,6 +71,21 @@ step_report() {
     --name "htmlp_q1_sched_${RUN_TAG}_fa${SCALE}_$(date +%Y%m%d_%H%M%S)"
 }
 
+step_analyze() {  # GPU 불필요, 기존 결과 읽기만
+  local runs=() name tr=()
+  for name in "${NAMES[@]}"; do  # 첫 run (fifo) 이 기준
+    [[ "$(state "$FA_DIR/$(rid_of "$name")")" == "done" ]] || die "미통과 run: $(rid_of "$name")"
+    runs+=("$FA_DIR/$(rid_of "$name")")
+  done
+  if [[ -f "$TRACE/summary.json" ]]; then
+    tr=(--trace "$TRACE" --trace-concurrency 16)
+  else
+    echo "경고: trace 없음 ($TRACE) -> 시뮬레이션 비교 생략" >&2
+  fi
+  "${P[@]}" $D/analyze_fa.py "${runs[@]}" "${tr[@]}"     --name "htmlp_q1_sched_${RUN_TAG}_fa${SCALE}_diag_$(date +%Y%m%d_%H%M%S)"
+  echo "공유: bash $D/server/sched_main.sh collect"
+}
+
 status() {
   for name in "${NAMES[@]}"; do
     printf '%-10s %s\n' "$(state "$FA_DIR/$(rid_of "$name")")" "$FA_DIR/$(rid_of "$name")"
@@ -91,7 +109,8 @@ collect() {
 case "${1:-}" in
   run) step_run ;;
   report) step_report ;;
+  analyze) step_analyze ;;
   status) status ;;
   collect) collect ;;
-  *) sed -n 2,20p "$0"; exit 1 ;;
+  *) sed -n 2,22p "$0"; exit 1 ;;
 esac
