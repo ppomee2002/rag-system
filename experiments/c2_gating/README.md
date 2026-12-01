@@ -210,3 +210,15 @@ uv run python experiments/c2_gating/make_arrivals.py \
   (t0 = 예정 도착 원점 -> 마지막 종료), `max_in_flight`. run_meta `load_model` 에 arrival 파일·scale.
 - `quick_report.py` / `sim_sched.py` / `analyze_trace.py` 는 closed-loop 전용 (fixed-arrival run 은 거부).
 - vLLM `max_num_seqs` 는 서버 쪽 한도라 fixed-arrival 에서도 vLLM 내부 대기는 생긴다 (client 쪽 제한은 없음).
+
+서버 스크립트 (짧은 명령, 실패 시 즉시 중단, 기존 결과 덮어쓰기 없음, 같은 `RUN_TAG` 재실행 시 PASS 한 run 은 건너뜀):
+
+```
+bash experiments/c2_gating/server/sched_smoke.sh all     # q6 closed-loop c4 HRRN+bypass -> 6 요청 fixed-arrival (scale 0,1)
+bash experiments/c2_gating/server/sched_main.sh run      # q32 B fixed-arrival x1: fifo / fifo_bypass / sjf / hrrn / dag (+bypass)
+bash experiments/c2_gating/server/sched_main.sh report   # arrival_report (기준 fifo_bypass)
+```
+
+각 run 직후 `check_sched.py` 판정 (`sched_check.{md,json,status}`): 오류·누수·선행조건·정책/bypass·bypass job 성질,
+기준 run 과 판정·score·evidence·prompt 일치, fixed-arrival 예정 순서·시각, admission delay (`ADM_MAX`, 기본 0.5s),
+원 trace 판정 일치.

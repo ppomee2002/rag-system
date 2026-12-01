@@ -502,3 +502,105 @@ def test_tiny_t5_memo_bypass_identical_and_threadsafe(tiny_t5):
         assert (g, f, s) == byp[0][:3] and b
     assert svc.idle(30) and svc.snapshot()["memo_requests"] == 0
     svc.close()
+
+
+# ---------------------------------------------------------------- 서버 gate: subset / check_sched
+def test_make_arrivals_subset(fa_runs, tmp_path):
+    import make_arrivals as ma
+
+    _, arr = fa_runs
+    p = ma.main(
+        ["--subset-of", str(arr), "--first", "4", "--name", "s4", "--output-dir", str(tmp_path)]
+    )
+    a = ma.load_arrivals(p)
+    full = ma.load_arrivals(arr)
+    assert a["n"] == 4 and a["arrivals"] == full["arrivals"][:4]
+    assert a["source"]["subset_of_sha256"] == full["sha256"]
+    for bad in (
+        ["--subset-of", str(arr), "--first", "0"],
+        ["--subset-of", str(arr)],
+        [str(arr), "--first", "2"],
+    ):
+        with pytest.raises(SystemExit):
+            ma.main([*bad, "--name", "x", "--output-dir", str(tmp_path)])
+
+
+def test_check_sched_pass_and_fail(fa_runs, bypass_run, tmp_path):
+    import shutil
+
+    import check_sched as cs
+
+    runs, arr = fa_runs
+    # fixed-arrival: 정책·bypass·arrival·baseline 모두 맞으면 PASS
+    rep = cs.check(
+        runs["hrrn"],
+        baseline=runs["fifo_bypass"],
+        arrivals=arr,
+        expect_policy="hrrn",
+        expect_bypass=True,
+        adm_max=0.5,
+    )
+    assert rep["ok"], [c for c in rep["checks"] if not c["ok"]]
+    names = " ".join(c["check"] for c in rep["checks"])
+    for k in (
+        "admission delay",
+        "투입 순서",
+        "arrival 파일 sha256",
+        "baseline",
+        "누수",
+        "정책 key",
+    ):
+        assert k in names
+    assert rep["info"]["n_bypassed"] and rep["info"]["admission_delay"]
+    # 기대 정책·bypass 가 다르거나 admission 한도가 너무 작으면 FAIL
+    for kw in ({"expect_policy": "sjf"}, {"expect_bypass": False}, {"adm_max": 0.0}):
+        r = cs.check(runs["hrrn"], arrivals=arr, **kw)
+        assert not r["ok"], kw
+    assert cs.check(runs["dag"], expect_policy="dag", dag_alpha=0.1)["ok"]
+    assert not cs.check(runs["dag"], expect_policy="dag", dag_alpha=0.3)["ok"]
+    # closed-loop: 세 판정·smoke_check 까지
+    rep = cs.check(
+        bypass_run,
+        expect_policy="fifo",
+        expect_bypass=True,
+        require_all_actions=True,
+        require_smoke_check=True,
+    )
+    assert rep["ok"], [c for c in rep["checks"] if not c["ok"]]
+    # baseline 과 evidence 가 다르면 FAIL (사본의 한 행을 변조)
+    cp = tmp_path / "tampered"
+    shutil.copytree(runs["fifo_bypass"], cp)
+    q = sorted((cp / "conds").iterdir())[0] / "queries.jsonl"
+    lines = q.read_text(encoding="utf-8").splitlines()
+    for k, line in enumerate(lines):
+        r = json.loads(line)
+        if not r.get("warmup"):
+            r["evidence_sha16"] = "0" * 16
+            r["scores"] = [s + 1e-3 for s in r["scores"]]
+            lines[k] = json.dumps(r)
+            break
+    q.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rep = cs.check(runs["hrrn"], baseline=cp, arrivals=arr)
+    bad = [c for c in rep["checks"] if not c["ok"]]
+    assert bad and all("baseline" in c["check"] for c in bad)
+    assert (
+        "scores" in bad[0]["detail"]["mismatch"]
+        and "evidence_sha16" in bad[0]["detail"]["mismatch"]
+    )
+    # CLI: 결과 파일 (json / md / status) 를 만들고, 다시 부르면 덮어쓰지 않고 기존 판정 사용
+    rd = tmp_path / "cli"
+    shutil.copytree(runs["hrrn"], rd)
+    assert (
+        cs.main(
+            [str(rd), "--arrivals", str(arr), "--expect-policy", "hrrn", "--expect-bypass", "1"]
+        )
+        == 0
+    )
+    assert (rd / "sched_check.status").read_text().strip() == "PASS"
+    before = (rd / "sched_check.json").read_text(encoding="utf-8")
+    assert cs.main([str(rd), "--expect-policy", "sjf"]) == 0  # 기존 판정 재사용
+    assert (rd / "sched_check.json").read_text(encoding="utf-8") == before
+    rd2 = tmp_path / "cli2"
+    shutil.copytree(runs["hrrn"], rd2)
+    assert cs.main([str(rd2), "--expect-policy", "sjf"]) == 1
+    assert (rd2 / "sched_check.status").read_text().strip() == "FAIL"

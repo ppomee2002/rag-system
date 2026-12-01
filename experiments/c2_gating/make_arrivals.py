@@ -104,22 +104,55 @@ def scheduled_offsets(arrivals: dict, scale: float) -> list[float]:
     return [max(0.0, x["offset_s"] * scale) for x in arrivals["arrivals"]]
 
 
+def subset(path: str | Path, first: int) -> dict:
+    """기존 arrival 파일의 앞 N 개 (도착 순서·offset 그대로). 소수 요청 smoke 용."""
+    a = load_arrivals(path)
+    if not 0 < first <= a["n"]:
+        raise SystemExit(f"--first 1..{a['n']} (got {first})")
+    arr = a["arrivals"][:first]
+    return {
+        "version": VERSION,
+        "definition": a["definition"],
+        "source": {
+            **a["source"],
+            "subset_of": str(path),
+            "subset_of_sha256": a["sha256"],
+            "subset_first": first,
+        },
+        "origin_t_start": a["origin_t_start"],
+        "n": len(arr),
+        "arrivals": arr,
+    }
+
+
 def main(argv=None) -> Path:
     ap = argparse.ArgumentParser()
-    ap.add_argument("run_dir")
+    ap.add_argument("run_dir", nargs="?", help="closed-loop trace run (--subset-of 이면 생략)")
     ap.add_argument("--mode", default="B")
     ap.add_argument("--concurrency", type=int, default=16)
+    ap.add_argument("--subset-of", default=None, help="기존 arrivals.json 에서 앞 --first 개만")
+    ap.add_argument("--first", type=int, default=None)
     ap.add_argument("--name", required=True)
     ap.add_argument("--output-dir", default=str(ROOT / "results"))
     a = ap.parse_args(argv)
-    data = extract(a.run_dir, a.mode, a.concurrency)
+    if a.subset_of:
+        if a.run_dir or a.first is None:
+            raise SystemExit("--subset-of 는 --first 와 함께, run_dir 없이")
+        data = subset(a.subset_of, a.first)
+    else:
+        if not a.run_dir or a.first is not None:
+            raise SystemExit("run_dir 필요 (--first 는 --subset-of 전용)")
+        data = extract(a.run_dir, a.mode, a.concurrency)
     out = Path(a.output_dir) / "c2_gating" / "arrivals" / a.name
     out.mkdir(parents=True, exist_ok=False)  # 기존 결과 덮어쓰기 금지
     p = out / "arrivals.json"
     with open(p, "x", encoding="utf-8") as f:
         f.write(json.dumps(data, indent=2, ensure_ascii=False))
     offs = [x["offset_s"] for x in data["arrivals"]]
-    print(f"{data['n']} arrivals, span {offs[-1]:.3f}s -> {p}")
+    acts: dict = {}
+    for x in data["arrivals"]:
+        acts[x["action_measured"]] = acts.get(x["action_measured"], 0) + 1
+    print(f"{data['n']} arrivals, span {offs[-1]:.3f}s, actions {acts} -> {p}")
     return p
 
 
