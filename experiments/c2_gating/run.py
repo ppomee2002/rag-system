@@ -58,6 +58,7 @@ from c2_pipeline import GatedOfficialCRAG, GatingConfig  # noqa: E402
 from c2_web import WebReplay  # noqa: E402
 
 from rag.config import load_layered_config  # noqa: E402
+from rag.crag_official.t5_sched import build_policy  # noqa: E402
 from rag.crag_official.t5_service import T5Service  # noqa: E402
 from rag.telemetry.run_meta import (  # noqa: E402
     JsonlWriter,
@@ -106,7 +107,12 @@ def make_plan(modes, concs, repeats, seed, order) -> list[dict]:
 def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir: Path) -> dict:
     t5c = cfg["t5_service"]
     service = T5Service(
-        runner, t5c.get("batch_size", 1), t5c.get("memo", False), t5c.get("memo_verify", False)
+        runner,
+        t5c.get("batch_size", 1),
+        t5c.get("memo", False),
+        t5c.get("memo_verify", False),
+        policy=build_policy(t5c.get("policy", "fifo"), float(t5c.get("dag_alpha", 0.1))),
+        memo_bypass=bool(t5c.get("memo_bypass", False)),
     )
     g = cfg["gating"]
     gcfg = GatingConfig(
@@ -133,6 +139,8 @@ def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir:
     for c in pipe.all_chains:
         c.join(60)
     service.idle(60)
+    if not t5c.get("sched_stats_from_warmup", False):
+        service.reset_sched_stats()  # sim 처럼 측정 시작 시 빈 Runtime 통계
     n_warm_jobs, n_warm_chains = len(service.jobs), len(pipe.all_chains)
 
     profile_on = bool(t5c.get("profile_host", False)) and hasattr(runner, "profile")
@@ -199,6 +207,7 @@ def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir:
         "t5_queue_len": snap["queue_len"],
         "t5_running": snap["running"],
         "memo_requests_left": snap["memo_requests"],
+        "sched_requests_left": snap["sched_requests"],
         "unfinished_jobs": sum(1 for j in service.jobs if not j.done.is_set()),
         "thread_delta": threading.active_count() - threads_before,
     }
@@ -211,6 +220,7 @@ def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir:
         and not snap["queue_len"]
         and snap["running"] is None
         and not snap["memo_requests"]
+        and not snap["sched_requests"]
         and not leak["unfinished_jobs"]
         and leak["thread_delta_after_close"] <= 0
     )

@@ -17,6 +17,10 @@ t5_service:                     # B / C / Cbn 공통 (한 run 안의 모든 조�
   batch_size: 1                 # 1 = 공식
   memo: false                   # check_memo.py + memo_verify smoke 통과 후에만 true (세 조건 동시에)
   memo_verify: false            # memo hit 도 다시 계산해 비트 비교 (검증 run 전용)
+  policy: fifo                  # fifo (기존) | sjf | hrrn | dag — 모두 Runtime 추정 (sim_sched.py sjf:r / hrrn:r / dag{alpha}:r, 비선점)
+  dag_alpha: 0.1                # dag: key = 요청 남은 T5 작업 기대값 - alpha x 요청 경과 시간
+  memo_bypass: false            # memo 전부 hit 인 job 은 queue 없이 완료 (memo=true, memo_verify=false 필요)
+  sched_stats_from_warmup: false  # false: warmup 뒤 Runtime 통계 초기화 (sim 과 같이 빈 통계에서 시작)
   profile_host: false           # T5 worker encode/forward 별 wall·thread CPU·launch/sync 기록 (t5_profile.jsonl). 값은 같음
 
 gating:

@@ -323,6 +323,7 @@ class GatedOfficialCRAG:
         out: dict[str, Any] = {"request_id": rid, "index": item.index, "mode": cfg.mode}
         t_begin = clock()
         try:
+            self.t5.begin_request(rid, t_begin)  # T5 queue 정책 입력 (FIFO 에서는 기록만)
             with stopwatch() as sw:
                 with timer.stage("retrieval"):  # 공식 Contriever top-10 고정
                     passages = item.passages
@@ -345,6 +346,11 @@ class GatedOfficialCRAG:
                 action = official_action(flags)
                 decision.set(action, clock())
                 needs_web = action != "correct"
+                self.t5.note_decision(
+                    rid,
+                    need_int=action != "incorrect" and cfg.internal_refinement == "run",
+                    need_ext=needs_web,
+                )
                 if chain is not None and not needs_web:
                     chain.cancel("decided_correct")
                 if chain is None and needs_web:

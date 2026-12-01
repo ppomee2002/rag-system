@@ -60,7 +60,13 @@ class Trace:
         self.by_id = {j["job_id"]: j for j in self.jobs}
         self.chain = {c["request_id"]: c for c in cell["chains"]}
         self.ran = sorted(
-            (j for j in self.jobs if j.get("t_start") is not None and j.get("t_end") is not None),
+            (
+                j
+                for j in self.jobs
+                if j.get("t_start") is not None
+                and j.get("t_end") is not None
+                and not j.get("bypassed")  # memo bypass: caller thread 에서 끝남 (T5 점유 아님)
+            ),
             key=lambda j: j["t_start"],
         )
         self.makespan = cell["summary"]["makespan_s"]

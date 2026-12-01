@@ -20,6 +20,17 @@ Memo (선택, 기본 off): 같은 요청 안에서 **입력 텐서 (input_ids, p
 `memo_verify=True` 면 hit 도 다시 계산해 값이 비트 단위로 같은지 기록한다 (`memo_mismatch`).
 검증 전에는 켜지 않는다.
 
+Memo bypass (선택, 기본 off, memo=True 필요, memo_verify 와 함께 쓸 수 없음): submit 시 그 요청의
+memo 가 비어 있지 않으면 호출 thread 에서 토큰화하고, **모든 쌍이 memo hit** 이면 queue 를 거치지
+않고 바로 끝낸다 (forward 0, worker 시간 0, `bypassed=True`). 하나라도 miss 면 평소처럼 queue 에
+넣고 (토큰화 결과는 재사용) worker 가 실행 시점의 memo 로 다시 조회한다. memo 조회·기록·bypass
+완료·release·cancel 은 모두 service lock 안에서 일어난다. 토큰화는 caller / worker 가 같은 lock
+(`_enc_lock`) 으로 직렬화한다 (HF fast tokenizer 는 thread 간 동시 호출이 안전하지 않음).
+
+Queue 정책: `policy` 에 `rag.crag_official.t5_sched` 의 Runtime SJF / HRRN / DAG 를 넣으면 worker 가
+job 을 고를 때 그 key 를 쓴다 (비선점, batching 그대로). 기본은 기존 `PerJobFIFO`. 정책 입력 (요청
+시작 / 판정) 은 `begin_request` / `note_decision` 으로 받는다 (FIFO 에서는 기록만).
+
 취소: queue 에 있는 job 은 즉시 제거 (GPU 시간 0), 실행 중인 job 은 다음 batch 경계에서 멈춘다
 (그때까지의 GPU 시간은 job.busy_s 에 남는다 = 낭비).
 
@@ -36,6 +47,7 @@ encode / forward 호출마다 wall (perf_counter) 과 호출 thread 의 CPU 시�
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import threading
@@ -47,6 +59,7 @@ from typing import Any, Protocol
 
 from rag.crag_official import source
 from rag.crag_official.evaluator import PairScore, normalize_passage, pair_text
+from rag.crag_official.t5_sched import SchedState
 
 
 # ---------------------------------------------------------------- runner (tokenize / forward)
@@ -223,7 +236,13 @@ class T5Job:
     n_batches: int = 0
     usage: str | None = None  # 호출자가 기록: used | discarded
     error: str | None = None
+    bypassed: bool = False  # memo bypass: queue 를 거치지 않고 submit 에서 끝남
+    t_call: float | None = None  # submit 호출 시각 (caller 토큰화 전)
+    caller_encode_s: float = 0.0  # memo bypass 확인용 caller thread 토큰화 시간
+    sched_key: list | None = None  # 정책이 고를 때의 key 앞 두 항 (FIFO 는 None)
+    enq_seq: int = 0  # enqueue 순번 (service lock 안에서 부여, 같은 key 의 tie-break)
     done: threading.Event = field(default_factory=threading.Event, repr=False)
+    encs: list | None = field(default=None, repr=False)  # caller 가 미리 한 토큰화 결과
 
     def wait(self, timeout: float | None = None) -> list[float]:
         if not self.done.wait(timeout):
@@ -268,6 +287,10 @@ class T5Job:
             "n_batches": self.n_batches,
             "n_tokens": self.n_tokens,
             "error": self.error,
+            "bypassed": self.bypassed,
+            "t_call": rel(self.t_call),
+            "caller_encode_s": self.caller_encode_s,
+            "sched_key": self.sched_key,
             **{f"meta_{k}": v for k, v in self.meta.items()},
         }
 
@@ -300,11 +323,19 @@ class T5Service:
         policy: BatchPolicy | None = None,
         clock: Callable[[], float] = time.perf_counter,
         keep_jobs: bool = True,
+        memo_bypass: bool = False,
     ):
         self.runner = runner
         self.batch_size = max(1, int(batch_size))
         self.memo_enabled = bool(memo)
         self.memo_verify = bool(memo_verify)
+        self.memo_bypass = bool(memo_bypass)
+        if self.memo_bypass and not self.memo_enabled:
+            raise ValueError("memo_bypass=True 는 memo=True 필요")
+        if self.memo_bypass and self.memo_verify:
+            raise ValueError(
+                "memo_bypass 와 memo_verify 는 함께 쓸 수 없음 (verify 는 forward 필요)"
+            )
         self.policy = policy or PerJobFIFO()
         self.clock = clock
         self.keep_jobs = keep_jobs
@@ -312,10 +343,17 @@ class T5Service:
         self._queue: deque[T5Job] = deque()
         self._running: T5Job | None = None
         self._memo: dict[str, dict[str, float]] = {}  # request_id -> tensor key -> score
+        self._released: set[str] = set()  # release 된 요청: 늦은 submit 이 memo 를 다시 만들지 않음
+        self._enc_lock = threading.Lock() if self.memo_bypass else contextlib.nullcontext()
+        self._enq = itertools.count(1)
+        self.sched = SchedState()
+        if hasattr(self.policy, "bind"):
+            self.policy.bind(self.sched, self.clock)
         self._closed = False
         self.jobs: list[T5Job] = []
         self.busy_total_s = 0.0
         self.max_queue_len = 0
+        self.n_bypassed = 0
         self._thread = threading.Thread(target=self._loop, name="t5-worker", daemon=True)
         self._thread.start()
 
@@ -326,22 +364,62 @@ class T5Service:
         job = T5Job(str(request_id), kind, list(texts), bool(truncation), dict(meta or {}))
         job.scores = [None] * len(texts)
         job.n_tokens = [None] * len(texts)
+        job.t_call = self.clock()
+        if self.memo_bypass and texts:
+            with self._cv:
+                has_memo = bool(self._memo.get(job.request_id))
+            if has_memo:  # memo 가 빈 요청 (grading) 은 토큰화를 worker 에 그대로 둔다
+                job.encs = self._encode_all(job.texts, job.truncation)
+                job.caller_encode_s = self.clock() - job.t_call
         with self._cv:
             if self._closed:
                 raise RuntimeError("T5Service closed")
-            job.t_submit = self.clock()
             if not texts:  # 빈 job: 바로 완료 (GPU 사용 없음)
+                job.t_submit = self.clock()
                 job.status, job.t_start, job.t_end = "done", job.t_submit, job.t_submit
                 job.done.set()
+            elif job.encs is not None and self._bypass_locked(job):
+                pass
             else:
+                job.t_submit = self.clock()
+                job.enq_seq = next(self._enq)
                 self._queue.append(job)
-                if self.memo_enabled:  # 요청이 release 한 뒤에는 worker 가 다시 만들지 않는다
-                    self._memo.setdefault(job.request_id, {})
+                # 요청이 release 한 뒤에는 submit / worker 모두 memo 를 다시 만들지 않는다
+                if job.request_id not in self._released:
+                    if self.memo_enabled:
+                        self._memo.setdefault(job.request_id, {})
+                    self.sched.on_submit(job, job.t_submit, queued=True)
                 self.max_queue_len = max(self.max_queue_len, len(self._queue))
                 self._cv.notify_all()
             if self.keep_jobs:
                 self.jobs.append(job)
         return job
+
+    def _encode_all(self, texts: list[str], truncation: bool) -> list[Encoded]:
+        out = []
+        for t in texts:
+            with self._enc_lock:
+                out.append(self.runner.encode(t, truncation))
+        return out
+
+    def _bypass_locked(self, job: T5Job) -> bool:
+        """(service lock 안) 모든 쌍이 그 요청 memo 에 있으면 queue 없이 끝낸다."""
+        memo = self._memo.get(job.request_id)
+        if not memo or not all(e.key in memo for e in job.encs):
+            return False
+        job.scores = [memo[e.key] for e in job.encs]
+        job.n_tokens = [e.n_tokens for e in job.encs]
+        job.n_memo_hits = len(job.encs)
+        job.encs = None
+        job.bypassed = True
+        job.t_submit = job.t_start = job.t_call
+        job.t_end = self.clock()
+        job.status = "done"
+        self.n_bypassed += 1
+        self.sched.on_submit(job, job.t_submit, queued=False)
+        self.sched.on_bypass(job)
+        job.done.set()
+        return True
 
     def cancel(self, job: T5Job) -> str:
         with self._cv:
@@ -352,6 +430,7 @@ class T5Service:
                 self._queue.remove(job)
                 job.status, job.t_end = "cancelled", job.t_cancel
                 job.cancel_effect = "removed_from_queue"
+                self.sched.on_end(job)  # 정책의 요청 잔여 작업에서 뺀다 (통계에는 넣지 않음)
                 job.done.set()
             elif job.status == "running":
                 job.cancel_effect = "stop_requested"  # worker 가 stopped_running 으로 바꾼다
@@ -359,9 +438,29 @@ class T5Service:
                 job.cancel_effect = "after_done"
             return job.cancel_effect
 
+    def begin_request(self, request_id: str, t: float | None = None) -> None:
+        """요청 시작 (DAG 정책의 경과 시간 기준). FIFO 에서는 기록만."""
+        with self._cv:
+            rid = str(request_id)
+            self._released.discard(rid)  # 같은 id 를 다시 쓰는 새 요청
+            self.sched.begin_request(rid, self.clock() if t is None else t)
+
+    def note_decision(self, request_id: str, need_int: bool, need_ext: bool) -> None:
+        """grading 판정 확정. 판정 전에는 정책이 그 요청의 분기를 모른다."""
+        with self._cv:
+            self.sched.note_decision(str(request_id), need_int, need_ext)
+
+    def reset_sched_stats(self) -> None:
+        """Runtime 추정 통계 초기화 (warmup 뒤, sim 처럼 빈 통계에서 시작)."""
+        with self._cv:
+            self.sched.reset_stats()
+
     def release_request(self, request_id: str) -> None:
         with self._cv:
-            self._memo.pop(str(request_id), None)
+            rid = str(request_id)
+            self._memo.pop(rid, None)
+            self._released.add(rid)
+            self.sched.end_request(rid)
 
     def snapshot(self) -> dict:
         with self._cv:
@@ -369,6 +468,8 @@ class T5Service:
                 "queue_len": len(self._queue),
                 "running": self._running.id if self._running else None,
                 "memo_requests": len(self._memo),
+                "sched_requests": len(self.sched.reqs),
+                "n_bypassed": self.n_bypassed,
             }
 
     def idle(self, timeout: float = 30.0) -> bool:
@@ -395,7 +496,13 @@ class T5Service:
             "memo": self.memo_enabled,
             "memo_verify": self.memo_verify,
             "memo_scope": "request (같은 요청 안에서 입력 텐서가 같은 쌍)",
+            "memo_bypass": self.memo_bypass,
             "policy": self.policy.name,
+            "policy_detail": (
+                self.policy.describe()
+                if hasattr(self.policy, "describe")
+                else {"policy": self.policy.name}
+            ),
             "runner": self.runner.describe(),
         }
 
@@ -421,24 +528,27 @@ class T5Service:
                     job.status = "done"
                 self.busy_total_s += job.busy_s
                 self._running = None
+                self.sched.on_end(job)
                 job.done.set()
                 self._cv.notify_all()
 
     def _run_job(self, job: T5Job, memo: dict | None) -> None:
         t0 = self.clock()
-        encs = [self.runner.encode(t, job.truncation) for t in job.texts]
+        encs = job.encs if job.encs is not None else self._encode_all(job.texts, job.truncation)
+        job.encs = None  # 토큰화 결과는 job 기록에 남기지 않는다
         job.n_tokens = [e.n_tokens for e in encs]
         todo: list[int] = []
         verify: dict[int, float] = {}
-        for i, e in enumerate(encs):
-            if memo is not None and e.key in memo:
-                job.scores[i] = memo[e.key]
-                job.n_memo_hits += 1
-                if self.memo_verify:
-                    verify[i] = memo[e.key]
+        with self._cv:  # memo 조회·기록은 caller 의 bypass 확인과 같은 lock
+            for i, e in enumerate(encs):
+                if memo is not None and e.key in memo:
+                    job.scores[i] = memo[e.key]
+                    job.n_memo_hits += 1
+                    if self.memo_verify:
+                        verify[i] = memo[e.key]
+                        todo.append(i)
+                else:
                     todo.append(i)
-            else:
-                todo.append(i)
         job.busy_s += self.clock() - t0
         for batch in _batches(todo, encs, self.batch_size):
             if job.cancel_requested:
@@ -450,16 +560,17 @@ class T5Service:
             job.forward_s += dt
             job.busy_s += dt
             job.n_batches += 1
-            for i, s in zip(batch, out, strict=True):
-                if i in verify:
-                    diff = abs(s - verify[i])
-                    job.max_memo_abs_diff = max(job.max_memo_abs_diff, diff)
-                    job.memo_mismatch += s != verify[i]
-                else:
-                    job.scores[i] = s
-                    job.n_forward += 1
-                    if memo is not None:
-                        memo[encs[i].key] = s
+            with self._cv:
+                for i, s in zip(batch, out, strict=True):
+                    if i in verify:
+                        diff = abs(s - verify[i])
+                        job.max_memo_abs_diff = max(job.max_memo_abs_diff, diff)
+                        job.memo_mismatch += s != verify[i]
+                    else:
+                        job.scores[i] = s
+                        job.n_forward += 1
+                        if memo is not None:
+                            memo[encs[i].key] = s
             job.n_forward += sum(1 for i in batch if i in verify)
 
 
