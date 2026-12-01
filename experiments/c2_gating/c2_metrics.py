@@ -73,7 +73,10 @@ def condition_summary(
         for j in jobs_by_req.get(r["request_id"], []):
             cat = job_category(j, r["action"])
             acc[cat] = acc.get(cat, 0.0) + (j["busy_s"] or 0.0)
-            if j["status"] != "cancelled" or j.get("t_start") is not None:
+            # memo bypass job 은 queue 를 거치지 않음 -> queue 대기 분포에서 뺀다 (n_bypassed)
+            if (j["status"] != "cancelled" or j.get("t_start") is not None) and not j.get(
+                "bypassed"
+            ):
                 qwait[cat].append(j["queue_wait_s"])
         for c in per_req:
             per_req[c].append(acc[c])
@@ -155,6 +158,7 @@ def condition_summary(
             "utilization": busy_total / makespan if makespan > 0 else None,
             "queue_wait_s": {c: dist(v) for c, v in qwait.items()},
             "n_jobs": len(jobs),
+            "n_bypassed": sum(1 for j in jobs if j.get("bypassed")),
             "memo_hits": sum(j["n_memo_hits"] for j in jobs),
             "memo_mismatch": sum(j["memo_mismatch"] for j in jobs),
             "max_memo_abs_diff": max([j["max_memo_abs_diff"] for j in jobs] or [0.0]),
@@ -190,6 +194,40 @@ def condition_summary(
         },
         "chain_status": _count(c["status"] for c in chains),
         "gpu": gpu,
+    }
+
+
+def arrival_summary(rows: list[dict], makespan: float) -> dict:
+    """fixed-arrival 조건: 예정 도착 기준 / 실제 실행 기준 latency, admission delay, 분기별.
+
+    e2e_from_scheduled = 종료 - 예정 도착 (투입 지연 포함, sim 의 e2e 와 같은 기준)
+    e2e_exec           = pipeline 시작 -> 종료 (stopwatch)
+    makespan           = t0 (예정 도착 원점) -> 마지막 요청 종료
+    """
+    ok = [r for r in rows if not r.get("error") and r.get("arrival")]
+    by: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    for r in ok:
+        a = r["arrival"]
+        for k in ("e2e_from_scheduled", "e2e_exec", "admission_delay_s"):
+            by[r["action"]][k].append(a[k])
+    # dispatcher 는 순차라 투입 순서 = 예정 순서여야 한다. thread 진입 (t_admitted) 은 같은 예정
+    # 시각 (scale 0) 이면 OS 스케줄링으로 뒤바뀔 수 있어 개수만 기록.
+    disp = [
+        r["arrival"]["seq"]
+        for r in sorted(ok, key=lambda r: (r["arrival"]["t_dispatched"], r["arrival"]["seq"]))
+    ]
+    adm = [r["arrival"]["seq"] for r in sorted(ok, key=lambda r: r["arrival"]["t_admitted"])]
+    return {
+        "n_ok": len(ok),
+        "makespan_s": makespan,
+        "throughput_rps": len(ok) / makespan if makespan > 0 else None,
+        "e2e_from_scheduled": dist([r["arrival"]["e2e_from_scheduled"] for r in ok]),
+        "e2e_exec": dist([r["arrival"]["e2e_exec"] for r in ok]),
+        "admission_delay_s": dist([r["arrival"]["admission_delay_s"] for r in ok]),
+        "dispatch_lag_s": dist([r["arrival"]["dispatch_lag_s"] for r in ok]),
+        "by_action": {a: {k: dist(v) for k, v in sorted(d.items())} for a, d in sorted(by.items())},
+        "dispatch_order_matches_schedule": disp == sorted(disp),
+        "n_admit_order_inversions": sum(1 for a, b in zip(adm, adm[1:], strict=False) if b < a),
     }
 
 

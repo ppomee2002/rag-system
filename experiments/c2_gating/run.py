@@ -53,9 +53,10 @@ from c2_data import (  # noqa: E402
     select_indices,
     warmup_pool,
 )
-from c2_metrics import condition_summary, identity_check  # noqa: E402
+from c2_metrics import arrival_summary, condition_summary, identity_check  # noqa: E402
 from c2_pipeline import GatedOfficialCRAG, GatingConfig  # noqa: E402
 from c2_web import WebReplay  # noqa: E402
+from make_arrivals import load_arrivals, scheduled_offsets  # noqa: E402
 
 from rag.config import load_layered_config  # noqa: E402
 from rag.crag_official.t5_sched import build_policy  # noqa: E402
@@ -87,24 +88,90 @@ CLAIM_SCOPE = {
 
 
 # ---------------------------------------------------------------- plan
-def make_plan(modes, concs, repeats, seed, order) -> list[dict]:
+def make_plan(modes, concs, repeats, seed, order, scales=None) -> list[dict]:
+    """closed-loop: (mode, concurrency) 셀. fixed-arrival (scales 지정): (mode, arrival_scale) 셀,
+    concurrency = None (동시 실행 수 제한 없음)."""
+    axis = list(scales) if scales is not None else list(concs)
     plan = []
     for rep in range(repeats):
-        cells = [(m, c) for c in concs for m in modes]
+        cells = [(m, c) for c in axis for m in modes]
         if order == "shuffled":
             random.Random(seed * 1000 + rep).shuffle(cells)
-        elif order == "rotated":  # 동시 요청 수는 오름차순, mode 순서는 repetition 마다 회전
+        elif order == "rotated":  # 축 값은 오름차순, mode 순서는 repetition 마다 회전
             k = rep % len(modes)
             rot = modes[k:] + modes[:k]
-            cells = [(m, c) for c in concs for m in rot]
-        plan += [{"mode": m, "concurrency": c, "rep": rep} for m, c in cells]
+            cells = [(m, c) for c in axis for m in rot]
+        if scales is None:
+            plan += [{"mode": m, "concurrency": c, "rep": rep} for m, c in cells]
+        else:
+            plan += [
+                {"mode": m, "concurrency": None, "arrival_scale": s, "rep": rep} for m, s in cells
+            ]
     for i, p in enumerate(plan):
-        p["cond_id"] = f"{i:02d}_{p['mode']}_c{p['concurrency']}_r{p['rep']}"
+        if scales is None:
+            p["cond_id"] = f"{i:02d}_{p['mode']}_c{p['concurrency']}_r{p['rep']}"
+        else:
+            p["cond_id"] = f"{i:02d}_{p['mode']}_fa{p['arrival_scale']:g}_r{p['rep']}"
     return plan
 
 
+def run_fixed_arrival(pipe, items, arrivals, scale, t0, on_row) -> dict:
+    """예정 시각 (t0 + offset x scale) 에 요청마다 thread 를 띄운다. 이전 요청 완료를 기다리지 않고,
+    동시 실행 수 제한도 없다. 시각은 모두 t0 기준 (초)."""
+    offs = scheduled_offsets(arrivals, scale)
+    lock = threading.Lock()
+    inflight = {"cur": 0, "max": 0}
+
+    def client(x, t_sched, t_disp):
+        t_adm = time.perf_counter() - t0
+        with lock:
+            inflight["cur"] += 1
+            inflight["max"] = max(inflight["max"], inflight["cur"])
+            n_at = inflight["cur"]
+        try:
+            r = pipe.run(items[x["index"]], f"q{x['index']}", t0)
+        finally:
+            with lock:
+                inflight["cur"] -= 1
+        r["concurrency"] = None
+        r["arrival"] = {
+            "seq": x["seq"],
+            "source_request_id": x["request_id"],
+            "offset_s": x["offset_s"],
+            "scale": scale,
+            "t_scheduled": t_sched,
+            "t_dispatched": t_disp,  # thread 시작 직전 (dispatcher)
+            "t_admitted": t_adm,  # 요청 thread 진입 = 실제 투입
+            "t_exec_start": r.get("t_start"),  # pipeline 시작
+            "t_end": r.get("t_end"),
+            "admission_delay_s": t_adm - t_sched,
+            "dispatch_lag_s": t_disp - t_sched,
+            "in_flight_at_admit": n_at,
+            "e2e_from_scheduled": (r["t_end"] - t_sched) if r.get("t_end") is not None else None,
+            "e2e_exec": r.get("e2e_latency"),  # pipeline stopwatch (실제 실행 기준)
+        }
+        on_row(r)
+
+    ts = []
+    for x, off in zip(arrivals["arrivals"], offs, strict=True):
+        while True:
+            left = t0 + off - time.perf_counter()
+            if left <= 0:
+                break
+            time.sleep(min(left, 0.05))
+        t_disp = time.perf_counter() - t0
+        t = threading.Thread(target=client, args=(x, off, t_disp), name=f"arrival-{x['seq']}")
+        t.start()
+        ts.append(t)
+    for t in ts:
+        t.join()
+    return {"max_in_flight": inflight["max"], "n_dispatched": len(ts)}
+
+
 # ---------------------------------------------------------------- condition
-def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir: Path) -> dict:
+def run_condition(
+    cond, items, order, warmup, cfg, runner, engine, web, out_dir: Path, arrivals=None
+) -> dict:
     t5c = cfg["t5_service"]
     service = T5Service(
         runner,
@@ -167,11 +234,23 @@ def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir:
                 rows.append(r)
             qw.write(r)
 
-    ws = [threading.Thread(target=worker, name=f"client-{k}") for k in range(cond["concurrency"])]
-    for w in ws:
-        w.start()
-    for w in ws:
-        w.join()
+    fa_info = None
+    if cond.get("arrival_scale") is None:  # closed-loop (기존)
+        ws = [
+            threading.Thread(target=worker, name=f"client-{k}") for k in range(cond["concurrency"])
+        ]
+        for w in ws:
+            w.start()
+        for w in ws:
+            w.join()
+    else:  # fixed-arrival: concurrency 제한 없음, 순서·시각은 arrival 파일
+
+        def on_row(r):
+            with lock:
+                rows.append(r)
+            qw.write(r)
+
+        fa_info = run_fixed_arrival(pipe, items, arrivals, cond["arrival_scale"], t0, on_row)
     makespan = time.perf_counter() - t0
     gpu_stats = gpu.stop()
     host_stats = host.stop()
@@ -249,6 +328,15 @@ def run_condition(cond, items, order, warmup, cfg, runner, engine, web, out_dir:
         engine_max_active=getattr(engine, "max_active", None),
         t0_unix=t0_unix,
     )
+    if fa_info is not None:
+        summ["arrival"] = {
+            **arrival_summary(rows, makespan),
+            **fa_info,
+            "scale": cond["arrival_scale"],
+            "arrival_file": arrivals["path"],
+            "arrival_sha256": arrivals["sha256"],
+            "concurrency_limit": None,
+        }
     if host_stats is not None:
         summ["host"] = host_stats
     if prof_stats is not None:
@@ -302,7 +390,18 @@ def main(argv=None):
     ap.add_argument(
         "--purpose",
         default="pre",
-        choices=["smoke", "quick", "gonogo", "main", "sensitivity", "pre"],
+        choices=["smoke", "quick", "gonogo", "main", "sensitivity", "pre", "arrival"],
+    )
+    ap.add_argument(
+        "--arrival-file",
+        default=None,
+        help="make_arrivals.py 결과. 주면 fixed-arrival 모드 (요청 순서·도착 시각 고정, "
+        "--concurrency 무시, 동시 실행 수 제한 없음)",
+    )
+    ap.add_argument(
+        "--arrival-scales",
+        default=None,
+        help="fixed-arrival 도착 간격 배수 목록 (예: 0,0.5,1,2). 0 = 전체 동시 투입",
     )
     ap.add_argument("--run-id", default=None)
     ap.add_argument("--mock", action="store_true", help="T5·generator 를 mock 으로 (로컬 점검)")
@@ -324,14 +423,40 @@ def main(argv=None):
     seed = int(cfg.get("seed", 0))
     items, data_info = load_items(a.repo, a.answers)
     ref_a = reference_actions(a.reference_scores) if a.reference_scores else None
-    idx, sel = select_indices(
-        items,
-        indices_file=a.indices_file,
-        limit=a.limit,
-        per_action=a.per_action,
-        ref_actions=ref_a,
-        seed=seed,
-    )
+    arrivals, scales = None, None
+    if a.arrival_file:
+        if a.indices_file or a.limit or a.per_action:
+            raise SystemExit(
+                "--arrival-file 는 질문 집합·순서를 정한다: --indices-file/--limit/"
+                "--per-action 와 함께 쓰지 않음"
+            )
+        if not a.arrival_scales:
+            raise SystemExit("--arrival-file 에는 --arrival-scales 필요 (예: 0,0.5,1,2)")
+        arrivals = load_arrivals(a.arrival_file)
+        scales = [float(x) for x in a.arrival_scales.split(",")]
+        if any(s < 0 for s in scales) or len(set(scales)) != len(scales):
+            raise SystemExit(f"--arrival-scales: 0 이상, 중복 없음 (got {scales})")
+        idx = [x["index"] for x in arrivals["arrivals"]]
+        bad = [i for i in idx if not 0 <= i < len(items)]
+        if bad:
+            raise SystemExit(f"arrival index 가 데이터 범위 밖: {bad[:10]}")
+        sel = {
+            "arrival_file": arrivals["path"],
+            "arrival_sha256": arrivals["sha256"],
+            "arrival_source": arrivals["source"],
+            "n": len(idx),
+        }
+    elif a.arrival_scales:
+        raise SystemExit("--arrival-scales 는 --arrival-file 과 함께")
+    else:
+        idx, sel = select_indices(
+            items,
+            indices_file=a.indices_file,
+            limit=a.limit,
+            per_action=a.per_action,
+            ref_actions=ref_a,
+            seed=seed,
+        )
     wcfg = cfg.get("web") or {}
     if not a.web_cache:
         raise SystemExit("--web-cache (prefetch_web.py 결과) 필요")
@@ -357,7 +482,7 @@ def main(argv=None):
         )
     modes = a.modes.split(",")
     concs = [int(x) for x in a.concurrency.split(",")]
-    plan = make_plan(modes, concs, a.repeats, seed, a.order)
+    plan = make_plan(modes, concs, a.repeats, seed, a.order, scales)
     n_warm = int(cfg["run"].get("warmup_queries", 3))
     sel_set = set(idx)
     warmup = [
@@ -374,7 +499,7 @@ def main(argv=None):
     orders = {}
     for rep in range(a.repeats):
         o = list(idx)
-        if a.order != "fixed":
+        if a.order != "fixed" and arrivals is None:  # fixed-arrival: arrival 파일 순서 고정
             random.Random(seed * 7919 + rep).shuffle(o)
         orders[rep] = o
 
@@ -411,23 +536,60 @@ def main(argv=None):
                 "vllm_launch": vllm_launch_view(a.vllm_launch_meta),
                 "placement": placement,
                 "warmup_indices": warmup,
+                "load_model": (
+                    {"kind": "closed_loop", "concurrency": concs}
+                    if arrivals is None
+                    else {
+                        "kind": "fixed_arrival",
+                        "scales": scales,
+                        "concurrency_limit": None,
+                        "arrival_file": arrivals["path"],
+                        "arrival_sha256": arrivals["sha256"],
+                        "arrival_source": arrivals["source"],
+                        "n_arrivals": arrivals["n"],
+                        "span_s_unscaled": arrivals["arrivals"][-1]["offset_s"],
+                        "definition": arrivals["definition"],
+                    }
+                ),
             },
         ),
     )
     write_new(
         run_dir / "plan.json",
-        json.dumps({"plan": plan, "orders": orders, "indices": idx}, indent=2),
+        json.dumps(
+            {
+                "plan": plan,
+                "orders": orders,
+                "indices": idx,
+                "arrival_offsets_unscaled": (
+                    [x["offset_s"] for x in arrivals["arrivals"]] if arrivals else None
+                ),
+            },
+            indent=2,
+        ),
     )
     results = {}
     for cond in plan:
         print(f"== {cond['cond_id']} (n={len(idx)})", flush=True)
-        res = run_condition(cond, items, orders[cond["rep"]], warmup, cfg, runner, engine, web, out)
+        res = run_condition(
+            cond, items, orders[cond["rep"]], warmup, cfg, runner, engine, web, out, arrivals
+        )
         s = res["summary"]
         print(
             f"   thr={s['throughput_rps']:.3f}/s e2e_mean={s['e2e']['mean']:.3f}s "
             f"p95={s['e2e']['p95']:.3f}s errors={s['n_errors']} leak_ok={s['leak']['ok']}",
             flush=True,
         )
+        if "arrival" in s:
+            fa = s["arrival"]
+            print(
+                f"   fixed-arrival x{fa['scale']:g}: e2e(sched) mean="
+                f"{fa['e2e_from_scheduled']['mean']:.3f}s "
+                f"p95={fa['e2e_from_scheduled']['p95']:.3f}s "
+                f"admission_delay max={fa['admission_delay_s']['max']:.4f}s "
+                f"max_in_flight={fa['max_in_flight']}",
+                flush=True,
+            )
         results[cond["cond_id"]] = res
     summary = {
         "experiment_mode": emode,

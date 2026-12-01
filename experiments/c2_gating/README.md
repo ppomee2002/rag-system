@@ -184,3 +184,29 @@ experiments/c2_gating/
 - 실행 중 T5 job 취소는 batch 경계에서만.
 - 동시 요청에서는 evidence·prompt 가 같아도 vLLM batch 구성 차이로 greedy 출력이 달라질 수 있다 (`identity.prediction`).
 - vLLM `max_num_seqs=8` (MODE A 설정 유지) 이므로 동시 16/32 에서는 vLLM 내부 대기가 생긴다 (병목 해석 시 구분).
+
+## 11. T5 queue 정책 / Fixed-arrival
+
+T5 queue 정책 (`t5_service.policy`, 기본 `fifo`): `sjf` / `hrrn` / `dag` (`dag_alpha`, 기본 0.1) —
+`rag.crag_official.t5_sched`, `sim_sched.py` 의 Runtime 정책 (`sjf:r` / `hrrn:r` / `dag{a}:r`) 과 같은 key, 비선점.
+`t5_service.memo_bypass=true` (memo=true, memo_verify=false 필요): 전부 memo hit 인 job 만 queue 없이 완료.
+
+Fixed-arrival (기본은 closed-loop 그대로):
+
+```
+# 1) B trace 에서 요청 순서·도착 시각 추출 (CPU)
+uv run python experiments/c2_gating/make_arrivals.py \
+    results/c2_gating/controlled_replay/quick/htmlp_q1_c16_q32 --mode B --concurrency 16 --name htmlp_q1_B_c16
+# 2) run.py --arrival-file ... --arrival-scales 0,0.5,1,2 --purpose arrival (--concurrency 무시, 동시 실행 제한 없음)
+# 3) uv run python experiments/c2_gating/arrival_report.py <기준 run> <비교 run>... --name <이름>
+```
+
+- 정의 (sim_arrival.py FixedArrivalSim): `build_specs` 를 t_start 정렬, origin = 첫 t_start,
+  예정 도착 = max(0, (t_start - origin) x scale). 이전 요청 완료와 무관하게 예정 시각에 thread 로 투입.
+- 모든 mode / 정책 / scale 이 같은 arrival 파일 (sha256 기록) -> 같은 요청 순서·도착 시각.
+- 행 `arrival`: `t_scheduled` / `t_dispatched` / `t_admitted` (실제 투입) / `t_exec_start` / `t_end`,
+  `admission_delay_s`, `e2e_from_scheduled` (종료 - 예정 도착, sim e2e 기준) / `e2e_exec` (pipeline 실행).
+- 조건 `summary.json` `arrival`: 두 latency 의 mean/p50/p95/p99/max, 분기별, throughput, makespan
+  (t0 = 예정 도착 원점 -> 마지막 종료), `max_in_flight`. run_meta `load_model` 에 arrival 파일·scale.
+- `quick_report.py` / `sim_sched.py` / `analyze_trace.py` 는 closed-loop 전용 (fixed-arrival run 은 거부).
+- vLLM `max_num_seqs` 는 서버 쪽 한도라 fixed-arrival 에서도 vLLM 내부 대기는 생긴다 (client 쪽 제한은 없음).

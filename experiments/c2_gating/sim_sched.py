@@ -175,7 +175,11 @@ def job_spec(js: list[dict], kind: str, ext_pair_med: float | None = None) -> Jo
 
 
 def switch_gap(jobs: list[dict]) -> float:
-    ran = sorted((j for j in jobs if j.get("t_start") is not None), key=lambda j: j["t_start"])
+    ran = sorted(
+        # memo bypass job 은 caller thread 에서 끝나 worker 순서에 없다
+        (j for j in jobs if j.get("t_start") is not None and not j.get("bypassed")),
+        key=lambda j: j["t_start"],
+    )
     gaps = []
     for a, b in itertools.pairwise(ran):
         if b["t_submit"] <= a["t_end"]:  # b 가 a 끝날 때 이미 대기 중

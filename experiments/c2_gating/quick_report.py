@@ -44,6 +44,10 @@ def load_cells(run_dirs: list[str]) -> dict[tuple[str, int], dict]:
     for rd in run_dirs:
         for d in sorted((Path(rd) / "conds").iterdir()):
             s = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+            if s["cond"].get("arrival_scale") is not None:
+                raise SystemExit(
+                    f"{d}: fixed-arrival 조건 (closed-loop 전용 도구). arrival_report.py 사용"
+                )
             key = (s["cond"]["mode"], int(s["cond"]["concurrency"]))
             if key in cells:
                 raise SystemExit(f"같은 셀 중복 {key}: 반복 1 전용 리포트")
