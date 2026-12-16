@@ -1,0 +1,182 @@
+"""experiments/prelim/fixed_k.py (Fixed-K Vanilla RAG) mock 테스트. GPU / 서버 없음."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from rag.llm.engine import LLMResponse
+
+PRELIM = Path(__file__).resolve().parents[1] / "experiments" / "prelim"
+
+
+def _load(name):
+    sys.path.insert(0, str(PRELIM))
+    spec = importlib.util.spec_from_file_location(name, PRELIM / f"{name}.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def make_data(tmp: Path, n: int = 20, with_ctxs: bool = True):
+    d = tmp / "repo" / "data" / "popqa"
+    d.mkdir(parents=True)
+    lines, srcs, ans = [], [], []
+    for i in range(n):
+        q = f"Who is person {i}?"
+        docs = [f"doc {k} about {i} ANS{i}" if k == 2 else f"doc {k} about {i}" for k in range(10)]
+        docs[8] = ""
+        lines += [f"{q} [SEP] {p}" for p in docs]
+        srcs.append(q)
+        row = {"id": 1000 + i, "question": q, "answers": [f"ANS{i}"]}
+        if with_ctxs:
+            row["ctxs"] = [
+                {"id": f"w{i}_{k}", "title": "t", "text": p, "score": str(2.0 - 0.1 * k)}
+                for k, p in enumerate(docs)
+            ]
+        ans.append(row)
+    (d / "test_popqa.txt").write_text("\n".join(lines), encoding="utf-8")
+    (d / "sources").write_text("\n".join(srcs), encoding="utf-8")
+    af = tmp / "answers.jsonl"
+    af.write_text("\n".join(json.dumps(r) for r in ans), encoding="utf-8")
+    return tmp / "repo", af
+
+
+class FakeEngine:
+    """prompt 에 정답 문자열이 있으면 그것을 답한다 (K>=3 이면 정답)."""
+
+    name = "fake"
+    model = "meta-llama/Llama-2-7b-hf"
+
+    def __init__(self, fail_first: int = 0):
+        self.calls = 0
+        self.fail_first = fail_first
+
+    def complete(self, req):
+        self.calls += 1
+        if self.calls <= self.fail_first:
+            raise RuntimeError("boom")
+        import re
+
+        m = re.search(r"ANS\d+", req.prompt.split("Instruction:")[0])
+        text = f" {m.group(0)}\n" if m else " unknown\n"
+        r = LLMResponse(text=text, engine="fake", model=self.model)
+        r.prompt_tokens = len(req.prompt.split())
+        r.completion_tokens = 2
+        r.finish_reason = "stop"
+        r.t_first_token = None
+        return r
+
+    def describe(self):
+        return {"models": {"data": [{"id": self.model, "max_model_len": 4096}]}}
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    repo, af = make_data(tmp_path)
+    fk = _load("fixed_k")
+    import rag.crag_official.completion_engine as ce
+
+    eng = FakeEngine()
+    monkeypatch.setattr(ce, "build_generator_engine", lambda cfg: eng)
+    monkeypatch.setattr(fk, "create_run_dir", lambda sub, out, rid: _mk(tmp_path, sub, rid))
+    return fk, repo, af, tmp_path, eng
+
+
+def _mk(tmp, sub, rid):
+    p = tmp / "results" / sub / rid
+    p.mkdir(parents=True, exist_ok=False)
+    return p
+
+
+def _args(repo, af, *extra):
+    return ["--answers", str(af), "--repo", str(repo), "--reference-preds", "", *extra]
+
+
+def test_inputs_ctx_alignment(tmp_path):
+    repo, af = make_data(tmp_path)
+    c = _load("fk_common")
+    items = c.load_inputs(repo, af)
+    assert items[0]["doc_ids"][0] == "w0_0" and items[0]["retrieval_scores"][0] == 2.0
+    assert items[0]["ctx_alignment"][8] == "empty_both"
+    repo2, af2 = make_data(tmp_path / "b", with_ctxs=False)
+    assert c.load_inputs(repo2, af2)[0]["doc_ids"] is None  # 없으면 null (만들지 않음)
+
+
+def test_order_and_sample_deterministic():
+    c = _load("fk_common")
+    a = c.sample_indices(1399, 100, 42)
+    assert a == c.sample_indices(1399, 100, 42) and len(set(a)) == 100
+    o = c.build_order(a[:5], [1, 3, 5, 10], "shuffled", 42)
+    assert sorted(o) == sorted((i, k) for i in a[:5] for k in [1, 3, 5, 10])
+    assert o == c.build_order(a[:5], [1, 3, 5, 10], "shuffled", 42)
+    w = c.warmup_indices(1399, a, 3, 42)
+    assert not set(w) & set(a)
+
+
+def test_run_smoke_rows_and_resume(env):
+    fk, repo, af, tmp, eng = env
+    d = fk.main(_args(repo, af, "--smoke", "--run-id", "s1"))
+    rows = [json.loads(x) for x in (d / "rows.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 5 * 4
+    by = {(r["question_index"], r["K"]): r for r in rows}
+    qids = {k: {i for (i, kk) in by if kk == k} for k in (1, 3, 5, 10)}
+    assert qids[1] == qids[3] == qids[5] == qids[10]  # 조건별 같은 질문
+    for (_, k), r in by.items():
+        assert r["retrieval_latency"] is None and r["e2e_includes_retrieval"] is False
+        assert r["official_match"] == (1 if k >= 3 else 0)
+        assert len(r["doc_ids"]) == k and r["prompt_truncated_client"] is False
+        assert r["ttft"] is None  # fake 엔진은 first token 시각이 없음 -> null
+    r10 = next(r for r in rows if r["K"] == 10)
+    assert r10["actual_input_doc_count"] == 9 and r10["empty_doc_count"] == 1
+    assert len((d / "warmup.jsonl").read_text().splitlines()) == 1
+    # resume: 남은 것이 없으면 새 요청 없음
+    n = eng.calls
+    fk.main(_args(repo, af, "--resume", str(d)))
+    assert eng.calls - n == 1  # warmup 만
+    # 덮어쓰기 방지
+    with pytest.raises(FileExistsError):
+        fk.main(_args(repo, af, "--smoke", "--run-id", "s1"))
+
+
+def test_retry_and_failed_rows_resumed(env):
+    fk, repo, af, tmp, eng = env
+    eng.fail_first = 4  # warmup 1 시도 실패 + 재시도 ...
+    fk.time.sleep = lambda s: None
+    d = fk.main(_args(repo, af, "--smoke", "--warmup", "0", "--retries", "0", "--run-id", "r"))
+    fin = fk.final_rows(d)
+    assert sum(1 for r in fin if r["error"]) == 4
+    fk.main(_args(repo, af, "--resume", str(d), "--retries", "0"))
+    fin = fk.final_rows(d)
+    assert len(fin) == 20 and all(r["error"] is None for r in fin)
+
+
+def test_k10_check_identical(env):
+    fk, repo, af, tmp, eng = env
+    d = fk.main(_args(repo, af, "--smoke", "--run-id", "k"))
+    ref = tmp / "ref"
+    ref.mkdir()
+    rows = [r for r in fk.final_rows(d) if r["K"] == 10]
+    (ref / "preds.jsonl").write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "index": r["question_index"],
+                    "prediction": r["prediction"],
+                    "prompt_tokens": r["input_tokens"],
+                }
+            )
+            for r in rows
+        ),
+        encoding="utf-8",
+    )
+    cfg = yaml.safe_load((d / "config.yaml").read_text(encoding="utf-8"))
+    rc = {"method": "rag", "llm": dict(cfg["llm"]), "prompt_version": "v3_2024_10"}
+    (ref / "config.yaml").write_text(yaml.safe_dump(rc, allow_unicode=True), encoding="utf-8")
+    chk = fk.k10_check(d, ref, cfg)
+    assert chk["verdict"] == "comparable_identical" and chk["n_compared"] == 5
