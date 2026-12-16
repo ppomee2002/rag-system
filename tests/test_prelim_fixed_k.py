@@ -244,3 +244,36 @@ def test_analyze_fixed_k(tmp_path):
         assert (out / name).exists()
     with pytest.raises(FileExistsError):
         an.main([str(run), "--name", "t", "--out-root", str(tmp_path / "out")])
+
+
+def test_adaptive_k_and_stats():
+    m = _load("analyze_fk_detail")
+    s = [10, 9.9, 9.8, 5, 4.9, 4.8, 4.7, 4.6, 4.5, 4.4]
+    a = m.adaptive_k(s)
+    assert a["gap_index"] == 2 and a["above_gap"] == 3 and a["count"] == 8 and a["tail_cut"] == 0
+    assert m.adaptive_k(s, buffer=0)["count"] == 3
+    assert m.adaptive_k(list(reversed(s)), buffer=0)["count"] == 3  # 정렬 후 계산
+    assert abs(m.mcnemar_exact(0, 5) - 0.0625) < 1e-12 and m.mcnemar_exact(0, 0) == 1.0
+    b = m.paired_bootstrap([0, 0, 1, 1], [1, 1, 1, 1], 2000, 0)
+    assert b["diff"] == 0.5 and b["ci95"][0] <= 0.5 <= b["ci95"][1]
+
+
+def test_analyze_fk_detail(tmp_path):
+    m = _load("analyze_fk_detail")
+    run = make_fk_run(tmp_path / "run")
+    out = m.main([str(run), "--name", "d", "--n-boot", "500", "--out-root", str(tmp_path / "o")])
+    R = json.loads((out / "detail.json").read_text(encoding="utf-8"))
+    assert len(R["patterns"]) == 16 and sum(p["n"] for p in R["patterns"]) == 60
+    assert [(t["from"], t["to"]) for t in R["transitions"]] == [
+        (1, 3),
+        (3, 5),
+        (5, 10),
+        (1, 10),
+        (3, 10),
+    ]
+    assert sum(R["first_correct_k"].values()) == 60
+    assert R["adaptive_k"]["validation"]["descending"] == 60
+    assert R["adaptive_k"]["B5"]["is_paper_setting"] is True
+    assert min(int(x) for x in R["adaptive_k"]["B5"]["chosen_count_distribution"]) >= 6
+    assert "검색 시간 제외" in (out / "report.md").read_text(encoding="utf-8")
+    assert (out / "fig_d9_oracle_vs_fixed.png").exists()
