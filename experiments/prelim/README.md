@@ -8,7 +8,11 @@
 | `fixed_k.py` | Vanilla RAG Fixed-K (K=1,3,5,10): 기존 Contriever top-10 을 재생하고 앞 K 개만 사용 | vLLM (LLaMA2-7B TP2) |
 | `analyze_fixed_k.py` | K별 집계, 회귀·개선, Oracle A/B, 검색 특징 회귀 예측 (LR/RF), Adaptive-k, 그래프 1~4 | 없음 |
 | `crag_cost.py` | 기존 C2 trace: T5 forward·중복·분기별 비용, memo bypass vs FIFO (sim), speculation 측정·Oracle (ideal / sim), 그래프 5~7 | 없음 |
-| `fk_common.py`, `prelim_plot.py` | 입력 읽기·표본·결과 병합, 그래프 스타일 | - |
+| `analyze_fk_detail.py` | 16 패턴, K 전이 (McNemar exact, paired bootstrap), 최초 정답 K, TTFT·토큰·truncation, 점수-정답, Adaptive-k (EMNLP 2025), Oracle vs Fixed, 빈 문서 subset, 출력 품질, 첫 답변 보조평가 | 없음 |
+| `policy_fk.py` | Top-5 점수 특징으로 gain/loss/unchanged 3-class OOF 예측, 효용 기반 K 선택 정책 (S={1,3,5}, {1,3,5,10}), 비용 가중 (lam 사전 고정), Random K (같은 비용), Adaptive-k, Oracle | 없음 |
+| `diag_fixed_k.py` | 검색 점수 null 원인·파싱·ctxs 대조 진단 (읽기 전용) | 없음 |
+| `inventory.py` | results/ 의 실측 run (T5 정책·memo) / 시뮬레이션 결과 구분 목록 (읽기 전용) | 없음 |
+| `fk_common.py`, `fk_scores.py`, `prelim_plot.py` | 입력·표본·결과 병합, 점수 feature set (null 대체 없음)·첫 답변·Adaptive-k 규칙, 그래프 스타일 | - |
 
 ## 기존 코드와의 대응 (확인한 사실)
 
@@ -43,6 +47,27 @@ uv run python experiments/prelim/crag_cost.py \
 
 - 한 `--runs` 묶음 안에서는 (mode, concurrency) 셀이 겹치면 안 된다 (`quick_report.load_cells` 규칙). 반복 run 은 따로 분석한다.
 - 묶음 안의 run 들은 `t5_service` 설정 (memo, batch_size) 이 같아야 한다.
+
+## 기존 fk500 결과 분석 (GPU 없음, 결과 파일 수정 없음)
+
+```bash
+git pull
+R=results/prelim/fixed_k/fk500
+uv run python experiments/prelim/diag_fixed_k.py $R --answers $ANSWERS --name fk500_diag      # 점수 null 원인·파싱 대조
+uv run python experiments/prelim/analyze_fixed_k.py $R --name fk500_v2                      # 기존 이름과 겹치면 실패 (덮어쓰지 않음)
+uv run python experiments/prelim/analyze_fk_detail.py $R --name fk500_detail
+uv run python experiments/prelim/policy_fk.py $R --name fk500_policy
+```
+
+검색 점수 null 처리: 앞에서부터 연속 유효 점수 m 개 (m=1,3,5,10) 가 있는 질문만 해당 feature set 에 쓴다. null 은 대체하지 않고 제외 사유 (`score_null_at_rank<r>_<empty_doc|nonempty_doc>`) 와 함께 보고한다.
+`run_meta.doc_id_score_available` 은 문서 ID 존재만 센 값이라 점수 null 을 반영하지 않는다 (실행 코드는 수정하지 않음; `diag_fixed_k.py` S2 를 볼 것).
+
+## CRAG trace (기존 결과)
+
+```bash
+uv run python experiments/prelim/inventory.py --find 284,517,163,616,165,562,313.5       # 실측 / 시뮬레이션 구분
+uv run python experiments/prelim/crag_cost.py --runs <conds/ 가 있는 run> [--runs-alt memo_off=<run>]   [--check-memo results/c2_gating/check_memo/<ts>] --name crag_cost
+```
 
 ## 예상 실행 시간 (추정, 실측 아님)
 

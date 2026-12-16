@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from fk_common import ROOT, final_rows, read_jsonl  # noqa: E402
+from fk_scores import adaptive_k, availability, features_prefix  # noqa: E402
 from prelim_plot import SERIES, bar_labels, plt_mod, save  # noqa: E402
 
 MIN_CLASS = 8  # 클래스당 최소 표본 (이보다 적으면 모델을 학습하지 않고 보고만)
@@ -258,7 +259,7 @@ def predict(rows, qs, ks, feats: dict[int, dict], seed: int) -> dict:
     ref = max(ks)
     out: dict = {"feature_note": FEATURE_NOTE, "tasks": {}, "oof": []}
     if not feats:
-        out["status"] = "no_features (retrieval_scores 없음: 정답 파일 ctxs 미확인)"
+        out["status"] = "no_features (이 feature set 의 연속 유효 점수를 가진 질문 없음)"
         return out
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.linear_model import LogisticRegression
@@ -470,7 +471,7 @@ def render(name, check, pk, oracles, adaptive, pred, k10_checks) -> str:
         "| 정책 | Acc | avg K | avg in tok | token 감소 | latency 추정 mean | P95 | 회귀 | 개선 | K 분포 |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for o in [*oracles, *([adaptive] if adaptive else [])]:
+    for o in [*oracles, *[x for x in adaptive if "k_distribution" in x]]:
         L.append(
             f"| {o['policy']} | {f(o['accuracy'])} | {f(o['avg_k'], 2)} | "
             f"{f(o['avg_input_tokens'], 0)} | {f(o['input_token_reduction_vs_ref'])} | "
@@ -481,28 +482,40 @@ def render(name, check, pk, oracles, adaptive, pred, k10_checks) -> str:
         "",
         "- Oracle A: 기존 정답 보존을 위한 입력 비용 하한. Oracle B: 관측 K 후보 안 정확도 상한.",
         "- latency 추정 = 고른 K 의 측정값 재조합 (순차, 동시 1). 동시 요청 환경 성능 아님.",
-        "- Adaptive-k: 최대 인접 검색 점수 차 위치 k* 를 덮는 가장 작은 후보 K (실제 배포 가능한 규칙).",
+        "- Adaptive-k (EMNLP 2025 규칙): 정렬 점수 최대 인접 차 앞 문서 수 + buffer B, 관측 K 로 올림 근사. "
+        "top10 은 10개 점수가 모두 있는 질문만 (질문 집합이 다름).",
+        *[
+            f"- {x['policy']}: {x.get('status')} {x.get('chosen_count_distribution', '')}"
+            for x in adaptive
+        ],
         "",
         "## 검색 특징 기반 회귀 예측",
         "",
         f"- {pred.get('feature_note')}",
     ]
-    if pred.get("status"):
-        L.append(f"- **{pred['status']}**")
-    for key, t in pred.get("tasks", {}).items():
+    for fs, pr in pred.items():
+        av = pr.get("availability") or {}
         L.append(
-            f"- **{key}** {t['task']}: n={t['n']}, 회귀 {t['n_positive_regress']} "
-            f"(prevalence {f(t['prevalence'])}), status: {t['status']}"
+            f"### feature set {fs}: 유효 {av.get('n_valid')}/{av.get('n_total')}, 제외 사유 {av.get('excluded')}"
         )
-        for mn, m in (t.get("models") or {}).items():
+        if pr.get("status"):
+            L.append(f"- **{pr['status']}**")
+        for key, t in pr.get("tasks", {}).items():
             L.append(
-                f"  - {mn}: AUROC {f(m['auroc'])}, AUPRC {f(m['auprc'])} "
-                f"(prevalence {f(t['prevalence'])}), P/R@0.5 {f(m['precision@0.5'])}/"
-                f"{f(m['recall@0.5'])}"
+                f"- **{key}** {t['task']}: n={t['n']}, 회귀 {t['n_positive_regress']} "
+                f"(prevalence {f(t['prevalence'])}), status: {t['status']}"
             )
-        if t.get("adaptive_k_baseline"):
-            b = t["adaptive_k_baseline"]
-            L.append(f"  - adaptive-k baseline: AUROC {f(b['auroc'])}, AUPRC {f(b['auprc'])}")
+            for mn, m in (t.get("models") or {}).items():
+                L.append(
+                    f"  - {mn}: AUROC {f(m['auroc'])}, AUPRC {f(m['auprc'])} "
+                    f"(prevalence {f(t['prevalence'])}), P/R@0.5 {f(m['precision@0.5'])}/"
+                    f"{f(m['recall@0.5'])}"
+                )
+            if t.get("adaptive_k_baseline"):
+                bb = t["adaptive_k_baseline"]
+                L.append(
+                    f"  - max-gap 위치 단일 점수: AUROC {f(bb['auroc'])}, AUPRC {f(bb['auprc'])}"
+                )
     L.append("")
     return "\n".join(L)
 
@@ -527,13 +540,45 @@ def main(argv=None) -> Path:
         policy_eval(rows, qs, ks, choose(rows, qs, ks, "A"), "Oracle A"),
         policy_eval(rows, qs, ks, choose(rows, qs, ks, "B"), "Oracle B"),
     ]
-    feats = {i: ft for i in qs if (ft := features(qinfo.get(i, {}))) is not None}
-    adaptive = None
-    if len(feats) == len(qs):
-        adaptive = policy_eval(
-            rows, qs, ks, {i: adaptive_k_pick(feats[i], ks) for i in qs}, "Adaptive-k (max gap)"
+    # 점수 null 은 대체하지 않는다: feature set 별로 연속 유효 점수가 있는 질문만 (fk_scores)
+    avail = availability(qinfo, qs)
+    fsets = {
+        m: {i: ft for i in qs if (ft := features_prefix(qinfo.get(i, {}), m)) is not None}
+        for m in (5, 10)
+    }
+    feats = fsets[5]
+    pred = {
+        f"top{m}": predict(rows, qs, ks, fs, a.seed) | {"availability": avail[f"top{m}"]}
+        for m, fs in fsets.items()
+    }
+    adaptive = []
+    for m, b in ((10, 5), (5, 5), (5, 0)):
+        fs = fsets[m]
+        sub = [i for i in qs if i in fs]
+        name = f"Adaptive-k top{m} B={b}"
+        if not sub:
+            adaptive.append(
+                {
+                    "policy": name,
+                    "status": f"불가: top{m} 연속 점수 보유 질문 0 ({avail[f'top{m}']['excluded']})",
+                }
+            )
+            continue
+        cnt = {
+            i: adaptive_k([float(x) for x in qinfo[i]["retrieval_scores"][:m]], b)["count"]
+            for i in sub
+        }
+        pick = {i: min((k for k in ks if k >= cnt[i]), default=max(ks)) for i in sub}
+        pe = policy_eval(rows, sub, ks, pick, name)
+        pe["status"] = f"ok (n={len(sub)}/{len(qs)}" + (
+            ", 다른 정책과 질문 집합이 다름)" if len(sub) < len(qs) else ")"
         )
-    pred = predict(rows, qs, ks, feats, a.seed)
+        pe["chosen_count_distribution"] = dict(sorted(Counter(cnt.values()).items()))
+        pe["n_exact_observed"] = sum(1 for i in sub if cnt[i] in ks)
+        pe["note"] = (
+            "원 논문 B=5" if b == 5 else "B=0 비교용 변형"
+        ) + "; 관측 K 에 없는 선택 수는 올림 근사"
+        adaptive.append(pe)
     k10 = {}
     for rd in a.runs:
         p = Path(rd) / "k10_check.json"
@@ -549,7 +594,8 @@ def main(argv=None) -> Path:
         "k10_check": {
             k: {kk: vv for kk, vv in v.items() if kk != "prediction_diffs"} for k, v in k10.items()
         },
-        "n_with_features": len(feats),
+        "n_with_features": {f"top{m}": len(fs) for m, fs in fsets.items()},
+        "feature_availability": avail,
         "figures": figs,
         "notes": [
             "Oracle 은 배포 불가 사후 기준 (정답 사용). latency 는 측정값 재조합 추정 (동시 1).",
@@ -557,7 +603,7 @@ def main(argv=None) -> Path:
         ],
     }
     (d / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), "utf-8")
-    pred_oof = pred.pop("oof", [])
+    pred_oof = [{"feature_set": fs, **r} for fs, pr in pred.items() for r in pr.pop("oof", [])]
     (d / "predict.json").write_text(json.dumps(pred, indent=2, ensure_ascii=False), "utf-8")
     write_csv(d / "per_k.csv", pk)
     write_csv(d / "flips.csv", flips)
@@ -566,7 +612,7 @@ def main(argv=None) -> Path:
         d / "oracle.csv",
         [
             {**o, "k_distribution": json.dumps(o["k_distribution"])}
-            for o in oracles + ([adaptive] if adaptive else [])
+            for o in oracles + [x for x in adaptive if "k_distribution" in x]
         ],
     )
     write_csv(d / "predict_oof.csv", pred_oof)

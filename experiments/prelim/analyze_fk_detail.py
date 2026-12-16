@@ -42,8 +42,17 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from analyze_fixed_k import choose, features, load, mean, pct, policy_eval  # noqa: E402
+from analyze_fixed_k import choose, load, mean, pct, policy_eval  # noqa: E402
 from fk_common import ROOT  # noqa: E402
+from fk_scores import (  # noqa: E402
+    adaptive_k,
+    aux_match,
+    availability,
+    features_prefix,
+    first_answer,
+    output_flags,
+    valid_prefix,
+)
 from prelim_plot import SERIES, TEXT2, bar_labels, plt_mod, save  # noqa: E402
 
 RET_NOTE = "retrieval time excluded (Contriever top-10 replayed)"
@@ -110,9 +119,12 @@ def validate_scores(qinfo: dict, qs: list[int]) -> dict:
         if not s:
             stats["missing"] += 1
             continue
+        stats[f"valid_prefix_{valid_prefix(s)}"] += 1
         if any(not isinstance(x, (int, float)) or x is None or math.isnan(x) for x in s):
-            stats["non_numeric"] += 1
-            continue
+            stats["has_null_or_non_numeric"] += 1
+            s = s[: valid_prefix(s)]
+            if len(s) < 2:
+                continue
         stats["n_scores_" + str(len(s))] += 1
         diffs = [s[k] - s[k + 1] for k in range(len(s) - 1)]
         if all(d >= 0 for d in diffs):
@@ -134,35 +146,20 @@ def validate_scores(qinfo: dict, qs: list[int]) -> dict:
     }
 
 
-def adaptive_k(scores: list[float], buffer: int = ADAPTIVE_B, tail: float = ADAPTIVE_TAIL) -> dict:
-    """공식 retriever.py (largest_gap) 와 같은 규칙. 반환 count = 넣을 문서 수."""
-    s = sorted(scores, reverse=True)  # find_threshold 는 내림차순 입력을 요구 (오름차순이면 뒤집음)
-    n = len(s)
-    gaps = [s[k] - s[k + 1] for k in range(n - 1)]
-    cut_tail = int((n - 1) * tail)
-    cand = gaps[: len(gaps) - cut_tail] if cut_tail else gaps
-    j = max(
-        range(len(cand)), key=lambda k: (cand[k], -k)
-    )  # 첫 번째 최대 (torch.argmin(diff) 와 같음)
-    return {
-        "gap_index": j,
-        "above_gap": j + 1,
-        "count": min(n, j + 1 + buffer),
-        "tail_cut": cut_tail,
-    }
-
-
-def adaptive_eval(rows, qs, ks, qinfo, buffer: int, n_boot: int, seed: int) -> dict:
+def adaptive_eval(rows, qs, ks, qinfo, buffer: int, n_boot: int, seed: int, m: int = 10) -> dict:
+    """점수 앞 m 개 (연속 유효) 로 원 규칙 적용. qs 는 그런 질문만 넘긴다."""
     ref = max(ks)
     pick, exact, up = {}, {}, {}
     for i in qs:
-        a = adaptive_k(qinfo[i]["retrieval_scores"], buffer)
+        a = adaptive_k([float(x) for x in qinfo[i]["retrieval_scores"][:m]], buffer)
         pick[i] = a["count"]
         up[i] = min((k for k in ks if k >= a["count"]), default=ref)
         exact[i] = a["count"] in ks
     ex = [i for i in qs if exact[i]]
     up_correct = {i: rows[(i, up[i])]["official_match"] for i in qs}
     res = {
+        "score_range": f"top{m}",
+        "n_questions": len(qs),
         "buffer": buffer,
         "is_paper_setting": buffer == ADAPTIVE_B,
         "chosen_count_distribution": dict(sorted(Counter(pick.values()).items())),
@@ -176,13 +173,13 @@ def adaptive_eval(rows, qs, ks, qinfo, buffer: int, n_boot: int, seed: int) -> d
             "avg_input_tokens": mean(rows[(i, pick[i])]["input_tokens"] for i in ex),
         },
         "round_up_approx": {
-            **policy_eval(rows, qs, ks, up, f"Adaptive-k B={buffer} (round-up approx)"),
+            **policy_eval(rows, qs, ks, up, f"Adaptive-k top{m} B={buffer} (round-up approx)"),
             "vs_ref": compare(rows, qs, ref, ref, n_boot, seed, cb=up_correct),
             "note": "실행하지 않은 K 는 그 이상인 가장 작은 실행 K 로 올림 (문서 더 많음). 정확한 값 아님",
         },
     }
     res["round_up_approx"]["vs_ref"]["from"] = f"K={ref}"
-    res["round_up_approx"]["vs_ref"]["to"] = f"adaptive B={buffer} (approx)"
+    res["round_up_approx"]["vs_ref"]["to"] = f"adaptive top{m} B={buffer} (approx)"
     return res, pick
 
 
@@ -266,7 +263,8 @@ def analyze(rows, qs, ks, qinfo, n_boot, seed) -> dict:
             }
         )
     # D6
-    feats = {i: f for i in qs if (f := features(qinfo.get(i, {}))) is not None}
+    avail = availability(qinfo, qs)
+    feats = {i: f for i in qs if (f := features_prefix(qinfo.get(i, {}), 5)) is not None}
     score = None
     if feats:
         from sklearn.metrics import roc_auc_score
@@ -296,7 +294,8 @@ def analyze(rows, qs, ks, qinfo, n_boot, seed) -> dict:
                     for fn in (
                         "top1",
                         "top1_top2",
-                        "top1_top10",
+                        "top1_top3",
+                        "top1_top5",
                         "max_adj_gap",
                         "score_entropy",
                         "score_mean",
@@ -316,16 +315,127 @@ def analyze(rows, qs, ks, qinfo, n_boot, seed) -> dict:
                 for k in ks
             },
             "auroc_feature_predicts_correct": auc,
+            "feature_set": "top5 (연속 유효 점수 5개, null 대체 없음)",
+            "n_used": len(ids),
+            "availability": avail,
             "note": "AUROC 0.5 = 무관, >0.5 = 값이 클수록 정답. 사후 상관이며 인과 아님",
         }
     # D7
     adaptive = {"validation": validate_scores(qinfo, qs)}
     picks = {}
-    if len(feats) == n:
-        for b in (ADAPTIVE_B, 0):
-            adaptive[f"B{b}"], picks[b] = adaptive_eval(rows, qs, ks, qinfo, b, n_boot, seed)
-    else:
-        adaptive["status"] = f"점수 있는 질문 {len(feats)}/{n} -> 미수행"
+    for m_, b_ in ((10, ADAPTIVE_B), (10, 0), (5, ADAPTIVE_B), (5, 0)):
+        sub = [i for i in qs if valid_prefix(qinfo.get(i, {}).get("retrieval_scores")) >= m_]
+        key = f"top{m_}_B{b_}"
+        if len(sub) < 2:
+            adaptive[key] = {
+                "status": f"불가: top{m_} 연속 점수 보유 {len(sub)}/{n}",
+                "availability": avail[f"top{m_}"],
+            }
+            continue
+        adaptive[key], picks[key] = adaptive_eval(rows, sub, ks, qinfo, b_, n_boot, seed, m_)
+        adaptive[key]["availability"] = avail[f"top{m_}"]
+        if len(sub) < n:
+            adaptive[key]["note_subset"] = (
+                f"점수 완전 질문 {len(sub)}/{n} 만: 다른 정책과 질문 집합이 다름"
+            )
+    # D10 실제 입력 문서 수 / 빈 문서, K=10 에서 문서 10개가 모두 있는 subset
+    docs = {}
+    for k in ks:
+        cnt = Counter(rows[(i, k)].get("actual_input_doc_count") for i in qs)
+        docs[str(k)] = {
+            "nonempty_doc_count_dist": {
+                str(x): v for x, v in sorted(cnt.items(), key=lambda t: (t[0] is None, t[0]))
+            },
+            "n_with_empty": sum(1 for i in qs if (rows[(i, k)].get("empty_doc_count") or 0) > 0),
+        }
+    full = [i for i in qs if rows[(i, ref)].get("actual_input_doc_count") == ref]
+    part = [i for i in qs if i not in set(full)]
+
+    def acc_sub(sub):
+        return (
+            {str(k): mean(rows[(i, k)]["official_match"] for i in sub) for k in ks} if sub else None
+        )
+
+    subset = {
+        "definition": f"K={ref} 입력에 비어 있지 않은 문서가 {ref} 개인 질문",
+        "n_full": len(full),
+        "n_with_empty": len(part),
+        "acc_all": acc_sub(qs),
+        "acc_full_docs": acc_sub(full),
+        "acc_with_empty_docs": acc_sub(part),
+        "transitions_full_docs": [
+            compare(rows, full, x, y, n_boot, seed) for x, y in zip(ks, ks[1:], strict=False)
+        ]
+        if len(full) > 1
+        else None,
+        "oracleB_full_docs": policy_eval(
+            rows, full, ks, choose(rows, full, ks, "B"), "Oracle B (full-doc subset)"
+        )
+        if full
+        else None,
+    }
+    # D11 출력 품질 / D12 첫 답변 보조 평가 (공식 official_match 는 그대로 주 지표)
+    outq, auxe = [], []
+    for k in ks:
+        rs = [rows[(i, k)] for i in qs]
+        fl = [output_flags(r.get("raw_output")) for r in rs]
+        mx = 100
+        outq.append(
+            {
+                "K": k,
+                "n": len(rs),
+                "finish_length_rate": mean(int(r.get("finish_reason") == "length") for r in rs),
+                "output_tokens_ge_max_rate": mean(
+                    int((r.get("output_tokens") or 0) >= mx) for r in rs
+                ),
+                "output_tokens_mean": mean(r.get("output_tokens") for r in rs),
+                **{f"rate_{key}": mean(int(x[key]) for x in fl) for key in fl[0]},
+                "raw_output_missing": sum(1 for r in rs if r.get("raw_output") is None),
+            }
+        )
+        om = [r["official_match"] for r in rs]
+        am = [aux_match(r.get("raw_output"), r["gold_answers"]) for r in rs]
+        only_off = [i for i, x, y in zip(qs, om, am, strict=True) if x and not y]
+        only_aux = [i for i, x, y in zip(qs, om, am, strict=True) if y and not x]
+        auxe.append(
+            {
+                "K": k,
+                "acc_official": mean(om),
+                "acc_first_answer": mean(am),
+                "official_only": len(only_off),
+                "first_answer_only": len(only_aux),
+                "mcnemar_exact_p": mcnemar_exact(len(only_off), len(only_aux)),
+                "examples_official_only": [
+                    {
+                        "index": i,
+                        "gold": rows[(i, k)]["gold_answers"][:3],
+                        "first": first_answer(rows[(i, k)].get("raw_output"))[:120],
+                        "raw": (rows[(i, k)].get("raw_output") or "")[:300],
+                    }
+                    for i in only_off[:5]
+                ],
+            }
+        )
+    aux_corr = {
+        (i, k): aux_match(rows[(i, k)].get("raw_output"), rows[(i, k)]["gold_answers"])
+        for i in qs
+        for k in ks
+    }
+    aux_pc = Counter("".join(str(aux_corr[(i, k)]) for k in ks) for i in qs)
+    aux_trans = []
+    for x, y in list(zip(ks, ks[1:], strict=False)) + [(k, ref) for k in ks[:-2]]:
+        aux_trans.append(
+            compare(
+                rows,
+                qs,
+                x,
+                y,
+                n_boot,
+                seed,
+                ca={i: aux_corr[(i, x)] for i in qs},
+                cb={i: aux_corr[(i, y)] for i in qs},
+            )
+        )
     # D9
     oracles = []
     for rule in ("A", "B"):
@@ -356,6 +466,15 @@ def analyze(rows, qs, ks, qinfo, n_boot, seed) -> dict:
         "_adaptive_picks": picks,
         "oracles": oracles,
         "best_fixed_k": best_fixed,
+        "doc_counts": docs,
+        "full_doc_subset": subset,
+        "output_quality": outq,
+        "first_answer_eval": {
+            "per_k": auxe,
+            "patterns": dict(aux_pc.most_common()),
+            "transitions": aux_trans,
+            "definition": "원 출력에서 제어 토큰 제거 후 첫 비어 있지 않은 줄에 공식 match 적용 (보조 지표; 공식 결과는 그대로)",
+        },
         "headroom_oracleB_minus_best_fixed": oracles[1]["accuracy"]
         - mean(rows[(i, best_fixed)]["official_match"] for i in qs),
     }
@@ -476,7 +595,7 @@ def figures(d: Path, R: dict) -> list[str]:
             label=o["policy"],
             zorder=3,
         )
-    for key, mk in (("B5", "s"), ("B0", "^")):
+    for key, mk in (("top5_B0", "^"), ("top10_B5", "s")):
         a = (R["adaptive_k"].get(key) or {}).get("round_up_approx")
         if a:
             ax.scatter(
@@ -605,26 +724,33 @@ def render(name, R, check, k10) -> str:
         "",
         f"- 점수 사전 검증: {json.dumps(ad['validation'], ensure_ascii=False)}",
     ]
-    for key in ("B5", "B0"):
+    for key in ("top10_B5", "top10_B0", "top5_B5", "top5_B0"):
         v = ad.get(key)
         if not v:
+            continue
+        if "round_up_approx" not in v:
+            L.append(
+                f"- **{key}**: {v.get('status')} (제외 사유 {(v.get('availability') or {}).get('excluded')})"
+            )
             continue
         ra = v["round_up_approx"]
         es = v["exact_subset"] or {}
         L.append(
-            f"- **B={v['buffer']}** ({'논문 설정' if v['is_paper_setting'] else '비교용 변형, 논문 설정 아님'}): 선택 문서 수 분포 {v['chosen_count_distribution']}, "
-            f"실행 K 와 일치 {v['n_exactly_observed']}/{n}"
+            f"- **{key}** ({'논문 설정' if v['is_paper_setting'] else '비교용 변형, 논문 설정 아님'}, 질문 {v['n_questions']}/{n}): 선택 문서 수 분포 {v['chosen_count_distribution']}, "
+            f"실행 K 와 일치 {v['n_exactly_observed']}/{v['n_questions']}"
             + (
                 f" (그 부분집합 정확도 {f(es.get('accuracy'))} vs 같은 질문 K={ks[-1]} {f(es.get('accuracy_ref_same_questions'))})"
                 if es
                 else ""
             )
             + f"; 올림 근사: Acc {f(ra['accuracy'])}, avg in tok {f(ra['avg_input_tokens'], 0)}, vs K={ks[-1]} {ci(ra['vs_ref']['bootstrap'])}, McNemar p {f(ra['vs_ref']['mcnemar_exact_p'], 4)}"
+            + (f" — {v['note_subset']}" if v.get("note_subset") else "")
         )
     if ad.get("status"):
         L.append(f"- {ad['status']}")
     L += [
-        "- N=10, B=5 이면 선택 수는 항상 6~10 -> 실행 K {1,3,5,10} 중에서는 K=10 과만 일치. 6~9 는 추가 실행 없이는 정확 평가 불가.",
+        "- 점수 null 문서는 순위를 매길 수 없어 원 규칙 적용 불가: top10 은 10개 점수가 모두 있는 질문만, top5 는 앞 5개 점수 (null 대체 없음).",
+        "- top10 B=5: 선택 수 6~10 -> 관측 K 중 K=10 과만 일치. top5 B=5: 항상 5 (= Fixed K=5). B=0 은 비교용. 2, 4 등은 올림 근사.",
         "",
         "## D9 Oracle vs Fixed-K (Oracle = 정답을 보고 고른 사후 기준, 배포 불가)",
         "",
@@ -649,6 +775,69 @@ def render(name, R, check, k10) -> str:
         f"- Oracle latency 는 고른 K 의 측정값 재조합 ({RET_NOTE_KO}, 실행 시 동시성 그대로). 동시 요청 환경 성능이 아니다.",
         "",
     ]
+    sb = R["full_doc_subset"]
+    L += [
+        "",
+        f"## D10 실제 입력 문서 수 · 빈 문서 ({sb['definition']})",
+        "",
+        "| K | 비어 있지 않은 문서 수 분포 | 빈 문서 포함 질문 |",
+        "|---|---|---|",
+    ]
+    for k, v in R["doc_counts"].items():
+        L.append(f"| {k} | {v['nonempty_doc_count_dist']} | {v['n_with_empty']} |")
+    L += [
+        "",
+        f"- 문서 {ks[-1]}개 완전 subset n={sb['n_full']}, 빈 문서 포함 n={sb['n_with_empty']}",
+        "",
+        "| 집합 | " + " | ".join(f"Acc K{k}" for k in ks) + " |",
+        "|---" * (1 + len(ks)) + "|",
+    ]
+    for nm, key in (
+        ("전체", "acc_all"),
+        ("문서 완전", "acc_full_docs"),
+        ("빈 문서 포함", "acc_with_empty_docs"),
+    ):
+        accs = sb.get(key) or {}
+        L.append(f"| {nm} | " + " | ".join(f(accs.get(str(k))) for k in ks) + " |")
+    for t in sb.get("transitions_full_docs") or []:
+        L.append(
+            f"- 문서 완전 subset {t['from']}→{t['to']}: gain {t['gained']} / loss {t['lost']}, {ci(t['bootstrap'])}, McNemar p {f(t['mcnemar_exact_p'], 4)}"
+        )
+    if sb.get("oracleB_full_docs"):
+        L.append(f"- 문서 완전 subset Oracle B: {f(sb['oracleB_full_docs']['accuracy'])}")
+    L += [
+        "",
+        "## D11 출력 품질 (max_tokens=100)",
+        "",
+        "| K | finish=length | 출력 토큰 >= 100 | 평균 출력 토큰 | 여러 줄 | Comment | Question: | Instruction: | Answer: | Note: | 빈 출력 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for q in R["output_quality"]:
+        L.append(
+            f"| {q['K']} | {f(q['finish_length_rate'])} | {f(q['output_tokens_ge_max_rate'])} | {f(q['output_tokens_mean'], 1)} | {f(q['rate_multi_line'])} | "
+            f"{f(q['rate_comment'])} | {f(q['rate_question_marker'])} | {f(q['rate_instruction_marker'])} | {f(q['rate_answer_marker'])} | {f(q['rate_note_marker'])} | {f(q['rate_empty'])} |"
+        )
+    fa = R["first_answer_eval"]
+    L += [
+        "",
+        "## D12 첫 답변 보조 평가 (공식 official_match 결과는 그대로 주 지표)",
+        "",
+        f"- 정의: {fa['definition']}. 공식 postprocess 는 줄바꿈을 지우고 출력 전체를 이어 붙여 substring 판정 -> 뒤 군더더기에서 정답 문자열이 맞아도 공식은 정답",
+        "",
+        "| K | 공식 Acc | 첫 답변 Acc | 공식만 정답 | 첫 답변만 정답 | McNemar p |",
+        "|---|---|---|---|---|---|",
+    ]
+    for x in fa["per_k"]:
+        L.append(
+            f"| {x['K']} | {f(x['acc_official'])} | {f(x['acc_first_answer'])} | {x['official_only']} | {x['first_answer_only']} | {f(x['mcnemar_exact_p'], 4)} |"
+        )
+    L.append(f"- 첫 답변 기준 패턴: {fa['patterns']}")
+    for t in fa["transitions"]:
+        L.append(
+            f"- 첫 답변 기준 {t['from']}→{t['to']}: gain {t['gained']} / loss {t['lost']}, {ci(t['bootstrap'])}"
+        )
+    L.append("- 공식만 정답 예시: detail.json `first_answer_eval.per_k[*].examples_official_only`")
+
     return "\n".join(L)
 
 
