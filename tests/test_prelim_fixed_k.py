@@ -180,3 +180,67 @@ def test_k10_check_identical(env):
     (ref / "config.yaml").write_text(yaml.safe_dump(rc, allow_unicode=True), encoding="utf-8")
     chk = fk.k10_check(d, ref, cfg)
     assert chk["verdict"] == "comparable_identical" and chk["n_compared"] == 5
+
+
+def make_fk_run(d: Path, n: int = 60, seed: int = 0) -> Path:
+    """합성 fixed_k run 폴더 (분석 테스트용)."""
+    import random
+
+    rng = random.Random(seed)
+    d.mkdir(parents=True)
+    ks = [1, 3, 5, 10]
+    (d / "plan.json").write_text(json.dumps({"indices": list(range(n)), "ks": ks}), "utf-8")
+    rows, qs = [], []
+    for i in range(n):
+        s = sorted((rng.uniform(1, 2) for _ in range(10)), reverse=True)
+        qs.append(
+            {
+                "question_index": i,
+                "retrieval_scores": s,
+                "doc_words": [100] * 10,
+                "question_words": 6,
+            }
+        )
+        c10 = rng.random() < 0.6
+        for k in ks:
+            ok = c10 if k == 10 else (c10 and (s[0] - s[1] > 0.1 or rng.random() < 0.5))
+            rows.append(
+                {
+                    "question_index": i,
+                    "question": f"q{i}",
+                    "gold_answers": ["a"],
+                    "K": k,
+                    "prediction": "a" if ok else "b",
+                    "official_match": int(ok),
+                    "acc_normalized": int(ok),
+                    "input_tokens": 50 + 100 * k,
+                    "output_tokens": 5,
+                    "actual_input_doc_count": k,
+                    "e2e_latency": 0.5 + 0.1 * k,
+                    "generation_latency": 0.5 + 0.1 * k,
+                    "ttft": None,
+                    "error": None,
+                }
+            )
+    (d / "rows.jsonl").write_text("\n".join(json.dumps(r) for r in rows), "utf-8")
+    (d / "questions.jsonl").write_text("\n".join(json.dumps(q) for q in qs), "utf-8")
+    return d
+
+
+def test_analyze_fixed_k(tmp_path):
+    an = _load("analyze_fixed_k")
+    run = make_fk_run(tmp_path / "run")
+    out = an.main([str(run), "--name", "t", "--out-root", str(tmp_path / "out")])
+    s = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    pk = {r["K"]: r for r in s["per_k"]}
+    assert pk[10]["lost_vs_ref"] == 0 and pk[1]["lost_vs_ref"] >= 1
+    oa, ob = s["oracles"]
+    assert oa["regression_count"] == 0 and ob["regression_count"] == 0
+    assert ob["accuracy"] >= oa["accuracy"] - 1e-9 >= pk[10]["accuracy"] - 1e-9
+    assert sum(oa["k_distribution"].values()) == 60
+    pred = json.loads((out / "predict.json").read_text(encoding="utf-8"))
+    assert "K1" in pred["tasks"]
+    for name in ("fig1_k_accuracy_latency.png", "fig4_oracle_k_distribution.png"):
+        assert (out / name).exists()
+    with pytest.raises(FileExistsError):
+        an.main([str(run), "--name", "t", "--out-root", str(tmp_path / "out")])
