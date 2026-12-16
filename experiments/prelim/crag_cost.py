@@ -44,7 +44,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(C2))
 
 from c2_metrics import mean, pct  # noqa: E402
-from prelim_plot import SERIES, bar_labels, plt_mod, save  # noqa: E402
+from prelim_plot import SERIES, plt_mod, save  # noqa: E402
 from quick_report import ACTS, components, load_cells  # noqa: E402
 
 ROOT = HERE.parents[1]
@@ -124,12 +124,9 @@ def memo_census(check_dir: str | None) -> tuple[dict, dict]:
 def cost_cell(cell: dict, cfgi: dict, same: dict) -> tuple[dict, list[dict]]:
     rows = {r["request_id"]: r for r in cell["rows"] if not r.get("error")}
     act = {k: r["action"] for k, r in rows.items()}
-    idx = {k: r["index"] for k, r in rows.items()}
     agg: dict = defaultdict(lambda: defaultdict(float))
     per_req: dict = defaultdict(lambda: defaultdict(float))
     qwait = defaultdict(list)
-    reusable_est = defaultdict(float)  # (kind/action) -> pair
-    reusable_time_est = defaultdict(float)
     for j in cell["jobs"]:
         rid = j["request_id"]
         if rid not in act:
@@ -160,58 +157,9 @@ def cost_cell(cell: dict, cfgi: dict, same: dict) -> tuple[dict, list[dict]]:
             qwait[(k, "all")].append(j["queue_wait_s"])
         per_req[rid][k] += j.get("busy_s") or 0.0
         per_req[rid][k + "_pairs"] += n_fwd
-        # memo off run: 같은 텐서인 internal pair 는 재사용 가능 (check_memo 로 판정)
-        if k == "internal_refine" and not cfgi.get("memo") and same and st == "done" and n_fwd:
-            n_same = sum(1 for d in range(10) if same.get((idx[rid], d)))
-            pp = (j.get("forward_s") or 0.0) / n_fwd
-            for key in (a, "all"):
-                reusable_est[key] += n_same
-                reusable_time_est[key] += n_same * pp
     tot_fwd = sum(agg[f"{k}|all"]["forward_pairs"] for k in KINDS)
     tot_busy = sum(agg[f"{k}|all"]["busy_s"] for k in KINDS)
-    memo_on = bool(cfgi.get("memo"))
-    ir = agg["internal_refine|all"]
-    if memo_on:
-        reuse_pairs = sum(agg[f"{k}|all"]["memo_hits"] for k in KINDS)
-        fwd_with = tot_fwd + reuse_pairs  # memo 없었다면 forward 했을 pair
-        pp_int = ir["forward_s"] / ir["forward_pairs"] if ir["forward_pairs"] else None
-        reuse = {
-            "basis": "measured memo hits (memo on run: hit 은 이미 forward 하지 않음)",
-            "reusable_pairs": reuse_pairs,
-            "frac_of_forward_without_memo": reuse_pairs / fwd_with if fwd_with else None,
-            "internal_reuse_rate": ir["memo_hits"] / (ir["memo_hits"] + ir["forward_pairs"])
-            if (ir["memo_hits"] + ir["forward_pairs"])
-            else None,
-            "pair_forward_s_internal_measured": pp_int,
-            "note": "memo on run 의 internal forward 시간은 memo 이후 남은 pair 의 시간. 절감 시간은 "
-            "memo off run 의 internal forward 시간과 비교해야 측정값이 된다 (--runs-alt)",
-        }
-    else:
-        rp = reusable_est["all"]
-        reuse = {
-            "basis": "[추정] check_memo same_tensor 로 셈 (memo off run)"
-            if same
-            else "check_memo 없음",
-            "reusable_pairs": rp if same else None,
-            "frac_of_forward": rp / tot_fwd if same and tot_fwd else None,
-            "removable_time_s_est": reusable_time_est["all"] if same else None,
-            "frac_of_t5_busy_est": reusable_time_est["all"] / tot_busy
-            if same and tot_busy
-            else None,
-            "by_action": {
-                a: {
-                    "reusable_pairs": reusable_est[a],
-                    "removable_time_s_est": reusable_time_est[a],
-                    "frac_of_action_forward": reusable_est[a]
-                    / sum(agg[f"{k}|{a}"]["forward_pairs"] for k in KINDS)
-                    if sum(agg[f"{k}|{a}"]["forward_pairs"] for k in KINDS)
-                    else None,
-                }
-                for a in ACTS
-            }
-            if same
-            else None,
-        }
+    reuse = reuse_cost(cell, cfgi, same)
     # 요청별 잔여 연산량 = 판정 이후 T5 (internal + external) busy
     req_rows = []
     for rid, r in rows.items():
@@ -261,6 +209,100 @@ def cost_cell(cell: dict, cfgi: dict, same: dict) -> tuple[dict, list[dict]]:
         "batching_note": f"batch_size={cfgi.get('batch_size')}: forward 호출 수 (n_batches) 와 평가 pair 수를 구분",
     }
     return out, req_rows
+
+
+def reuse_cost(cell: dict, cfgi: dict, same: dict) -> dict:
+    """Internal refinement 중복 (grading 과 같은 입력) 의 비용을 세 기준으로 나눈다.
+
+    중복 pair 수
+      memo on (verify off) : 측정 n_memo_hits (이미 forward 하지 않음 = 실현된 절감)
+      memo on + memo_verify: hit 도 다시 forward 함 (n_forward 에 포함) -> 절감 0, 중복 수만 측정
+      memo off             : check_memo same_tensor (index, doc) 로 셈 [추정: 토큰화 결과 기준]
+    pair 당 순수 forward 시간: 같은 요청 grading job 의 forward_s / n_forward (같은 문서, 같은 run 측정)
+      [추정: 문서별 시간이 아니라 job 평균]. queue 대기는 따로 보고하고 제거된다고 가정하지 않는다.
+    """
+    rows = {r["request_id"]: r for r in cell["rows"] if not r.get("error")}
+    jobs_by_req = defaultdict(list)
+    for j in cell["jobs"]:
+        jobs_by_req[j["request_id"]].append(j)
+    memo_on, verify = bool(cfgi.get("memo")), bool(cfgi.get("memo_verify"))
+    if not memo_on and not same:
+        return {
+            "status": "memo off run 인데 check_memo 결과 없음 -> 중복 수를 알 수 없음 (--check-memo)"
+        }
+    tot_fwd = sum(j.get("n_forward") or 0 for j in cell["jobs"])
+    tot_fwd_s = sum(j.get("forward_s") or 0.0 for j in cell["jobs"])
+    per = []
+    for rid, r in rows.items():
+        js = jobs_by_req.get(rid, [])
+        g = [j for j in js if j["kind"] == "grading" and j.get("n_forward")]
+        pp = (sum(j["forward_s"] for j in g) / sum(j["n_forward"] for j in g)) if g else None
+        ij = [j for j in js if j["kind"] == "internal_refine" and j.get("status") == "done"]
+        if memo_on:
+            n_dup = sum(j.get("n_memo_hits") or 0 for j in ij)
+        else:
+            n_dup = sum(1 for d in range(10) if same.get((r["index"], d))) if ij else 0
+        per.append(
+            {
+                "action": r["action"],
+                "e2e": r["e2e_latency"],
+                "n_dup": n_dup,
+                "dup_exec_s": n_dup * pp if pp is not None else None,
+                "internal_exec_s": sum(j.get("busy_s") or 0.0 for j in ij),
+                "internal_forward_s": sum(j.get("forward_s") or 0.0 for j in ij),
+                "internal_queue_wait_s": sum(j.get("queue_wait_s") or 0.0 for j in ij),
+            }
+        )
+    realized = memo_on and not verify
+    n_dup = sum(x["n_dup"] for x in per)
+    dup_s = sum(x["dup_exec_s"] or 0.0 for x in per)
+    # 분모: memo 가 없었다면의 forward pair / forward 시간
+    den_fwd = tot_fwd + (n_dup if realized else 0)
+    den_s = tot_fwd_s + (dup_s if realized else 0.0)
+
+    def lat(sub):
+        e = sum(x["e2e"] for x in sub)
+        return {
+            "n": len(sub),
+            "dup_pairs": sum(x["n_dup"] for x in sub),
+            "dup_exec_s_sum": sum(x["dup_exec_s"] or 0.0 for x in sub),
+            "share_of_e2e_sum": (sum(x["dup_exec_s"] or 0.0 for x in sub) / e) if e else None,
+            "share_of_e2e_mean_per_request": mean(
+                [(x["dup_exec_s"] or 0.0) / x["e2e"] for x in sub if x["e2e"]]
+            ),
+            "internal_queue_wait_share_of_e2e_sum": (
+                sum(x["internal_queue_wait_s"] for x in sub) / e
+            )
+            if e
+            else None,
+            "internal_exec_share_of_e2e_sum": (sum(x["internal_exec_s"] for x in sub) / e)
+            if e
+            else None,
+        }
+
+    return {
+        "status": "ok",
+        "basis": (
+            "measured memo hits (실현된 절감)"
+            if realized
+            else (
+                "measured memo hits, memo_verify=true -> hit 도 재계산 (절감 0)"
+                if memo_on
+                else "[추정] check_memo same_tensor (memo off run)"
+            )
+        ),
+        "realized_in_this_run": realized,
+        "dup_pairs": n_dup,
+        "A_share_of_forward_pairs": n_dup / den_fwd if den_fwd else None,
+        "B_dup_exec_s_est": dup_s,
+        "B_share_of_t5_forward_time": dup_s / den_s if den_s else None,
+        "C_latency": {
+            grp: lat([x for x in per if grp == "all" or x["action"] == grp])
+            for grp in ("all", *ACTS)
+        },
+        "note": "C 의 비율은 중복 forward 순수 실행시간 / 요청 E2E. internal queue 대기는 별도 열이며 "
+        "중복 제거로 함께 사라진다고 가정하지 않는다 (대기 변화는 sim 으로만 추정)",
+    }
 
 
 # ---------------------------------------------------------------- sim helpers
@@ -349,6 +391,87 @@ def paired_detail(a: dict, b: dict) -> dict:
             "n_worse": sum(b[i]["e2e"] > a[i]["e2e"] + 1e-9 for i in ids),
             "n_better": sum(b[i]["e2e"] < a[i]["e2e"] - 1e-9 for i in ids),
         }
+    return out
+
+
+# 시뮬레이터 신뢰 기준 (결과를 보기 전에 고정). 하나라도 넘으면 sim 개선율을 확정 해석하지 않는다
+SIM_GATE = {"rel_mean": 0.05, "rel_p95": 0.10, "rel_throughput": 0.05, "rel_mae": 0.10}
+
+
+def _rank(xs):
+    order = sorted(range(len(xs)), key=lambda i: xs[i])
+    r = [0.0] * len(xs)
+    for k, i in enumerate(order):
+        r[i] = float(k)
+    return r
+
+
+def _corr(a, b):
+    n = len(a)
+    if n < 3:
+        return None
+    ma, mb = sum(a) / n, sum(b) / n
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((y - mb) ** 2 for y in b)
+    if not va or not vb:
+        return None
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b, strict=True)) / (va * vb) ** 0.5
+
+
+def sim_validation(ss, cell, mode, c) -> dict:
+    """측정 FIFO (이 셀의 실제 실행) vs 같은 trace 로 만든 sim FIFO."""
+    specs, info = ss.build_specs(cell, mode)
+    sim, res = run_sim(ss, specs, mode, c, "fifo", False, info["switch_gap_s"])
+    d = sim_detail(sim)
+    ids = [s.index for s in specs if s.index in d]
+    me = [next(s.measured_e2e for s in specs if s.index == i) for i in ids]
+    se = [d[i]["e2e"] for i in ids]
+    err = [y - x for x, y in zip(me, se, strict=True)]
+    rel = [e / x for e, x in zip(err, me, strict=True) if x]
+    n = len(ids)
+    m_thr = n / cell["summary"]["makespan_s"] if cell["summary"].get("makespan_s") else None
+    s_thr = n / res["makespan"] if res["makespan"] else None
+    out = {
+        "n": n,
+        "measured": {"mean": mean(me), "p95": pct(me, 0.95), "throughput": m_thr},
+        "sim_fifo": {"mean": mean(se), "p95": pct(se, 0.95), "throughput": s_thr},
+        "rel_err": {
+            "mean": mean(se) / mean(me) - 1 if mean(me) else None,
+            "p95": pct(se, 0.95) / pct(me, 0.95) - 1 if pct(me, 0.95) else None,
+            "throughput": s_thr / m_thr - 1 if m_thr and s_thr else None,
+        },
+        "per_request": {
+            "mean_signed_err_s": mean(err),
+            "mae_s": mean([abs(x) for x in err]),
+            "abs_err_p50_s": pct([abs(x) for x in err], 0.5),
+            "abs_err_p95_s": pct([abs(x) for x in err], 0.95),
+            "max_abs_err_s": max((abs(x) for x in err), default=None),
+            "rel_mae": mean([abs(x) for x in rel]),
+            "pearson": _corr(me, se),
+            "spearman": _corr(_rank(me), _rank(se)),
+        },
+        "by_action": {
+            a: {
+                "measured_mean": mean(
+                    [x for x, i in zip(me, ids, strict=True) if d[i]["action"] == a]
+                ),
+                "sim_mean": mean([y for y, i in zip(se, ids, strict=True) if d[i]["action"] == a]),
+            }
+            for a in ACTS
+        },
+        "spec_info": info,
+    }
+    r = out["rel_err"]
+    checks = {
+        "rel_mean": r["mean"],
+        "rel_p95": r["p95"],
+        "rel_throughput": r["throughput"],
+        "rel_mae": out["per_request"]["rel_mae"],
+    }
+    fails = [k for k, v in checks.items() if v is None or abs(v) > SIM_GATE[k]]
+    out["gate"] = SIM_GATE
+    out["trusted"] = not fails
+    out["gate_fail"] = fails
     return out
 
 
@@ -637,23 +760,35 @@ def figures(d: Path, cost: dict, spec: dict) -> list[str]:
         ax.set_title("T5 queue waiting by policy (measured)")
         ax.legend()
         figs.append(save(fig, d / "fig6_queue_wait_by_policy.png", "missing bar = job kind absent"))
-    # 7 reuse
-    rr = [(c, v["reuse"]) for c, v in cost.items() if v["reuse"].get("reusable_pairs")]
+    # 7 중복 비용: forward 비율 / GPU forward 시간 비율 / E2E 비율 (queue 대기 별도)
+    rr = [(c, v["reuse"]) for c, v in cost.items() if v["reuse"].get("status") == "ok"]
     if rr:
-        fig, ax = plt.subplots(figsize=(max(5, 1.3 * len(rr)), 3.6))
-        vals = [
-            100 * (r.get("frac_of_forward") or r.get("frac_of_forward_without_memo") or 0)
-            for _, r in rr
+        import numpy as np
+
+        fig, ax = plt.subplots(figsize=(max(6, 1.6 * len(rr)), 3.8))
+        x = np.arange(len(rr))
+        w = 0.2
+        series = [
+            ("% forward pairs", lambda r: r["A_share_of_forward_pairs"]),
+            ("% T5 forward time", lambda r: r["B_share_of_t5_forward_time"]),
+            ("% E2E (exec only)", lambda r: r["C_latency"]["all"]["share_of_e2e_sum"]),
+            (
+                "% E2E internal queue wait",
+                lambda r: r["C_latency"]["all"]["internal_queue_wait_share_of_e2e_sum"],
+            ),
         ]
-        b = ax.bar([c for c, _ in rr], vals, 0.55, color=SERIES[0])
-        bar_labels(ax, b)
-        ax.set_ylabel("% of T5 forward pairs")
-        ax.set_title("Reusable (identical-input) T5 evaluations")
+        for n, (lab, fn) in enumerate(series):
+            vals = [100 * (fn(r) or 0) for _, r in rr]
+            ax.bar(x + (n - 1.5) * w, vals, w, color=SERIES[n], label=lab)
+        ax.set_xticks(x, [c for c, _ in rr])
+        ax.set_ylabel("%")
+        ax.set_title("Duplicate internal-refinement evaluations: cost shares")
+        ax.legend(fontsize=7)
         figs.append(
             save(
                 fig,
                 d / "fig7_reusable_t5.png",
-                "memo off: [est] from check_memo same_tensor; memo on: measured hits",
+                "exec share = dup pairs x per-pair forward time [est]; queue wait shown separately, not assumed removable",
             )
         )
     return figs
@@ -693,25 +828,63 @@ def render(name, data) -> str:
         "",
         "## T5 비용 (S4, [측정])",
         "",
-        "| 셀 | memo | forward pair | grading | internal | external | busy s | 재사용 가능 pair | 비율(forward) | 제거 가능 시간 비율 |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| 셀 | memo | verify | forward pair | grading | internal | external | busy s |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for c, v in data["cost"].items():
-        bk, r = v["by_kind"], v["reuse"]
+        bk = v["by_kind"]
         L.append(
-            f"| {c} | {v['config'].get('memo')} | {f(v['totals']['forward_pairs'], 0)} | "
+            f"| {c} | {v['config'].get('memo')} | {v['config'].get('memo_verify')} | {f(v['totals']['forward_pairs'], 0)} | "
             + " | ".join(
                 f"{f(bk[k]['forward_pairs'], 0)} ({f(bk[k]['share_of_forward'], 2)})" for k in KINDS
             )
-            + f" | {f(v['totals']['t5_busy_s'], 1)} | {r.get('reusable_pairs')} | "
-            f"{f(r.get('frac_of_forward') or r.get('frac_of_forward_without_memo'))} | {f(r.get('frac_of_t5_busy_est'))} |"
+            + f" | {f(v['totals']['t5_busy_s'], 1)} |"
         )
     L += [
         "",
-        "- 평가 pair (= sample) 와 forward 호출 수: cost.json `by_kind.*.pairs_evaluated` / `forward_calls` (batch_size 기록).",
+        "### Internal refinement 중복 비용: 세 기준 분리 (queue 대기는 제거 가정 안 함)",
+        "",
+        "| 셀 | 근거 | 중복 pair | A forward 비율 | B T5 forward 시간 비율 [추정] | C E2E 비율 (실행만) | 요청별 평균 | internal queue 대기 / E2E | internal 실행 / E2E |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for c, v in data["cost"].items():
+        r = v["reuse"]
+        if r.get("status") != "ok":
+            L.append(f"| {c} | {r.get('status')} | | | | | | | |")
+            continue
+        la = r["C_latency"]["all"]
+        L.append(
+            f"| {c} | {r['basis']} | {r['dup_pairs']} | {f(r['A_share_of_forward_pairs'])} | {f(r['B_share_of_t5_forward_time'])} | "
+            f"{f(la['share_of_e2e_sum'])} | {f(la['share_of_e2e_mean_per_request'])} | {f(la['internal_queue_wait_share_of_e2e_sum'])} | {f(la['internal_exec_share_of_e2e_sum'])} |"
+        )
+    L += [
+        "",
+        "- 분기별 값: cost.json `cost.<셀>.reuse.C_latency.<action>`. 평가 pair (= sample) 와 forward 호출 수: `by_kind.*.pairs_evaluated` / `forward_calls`.",
+        "- 중복을 없애면 줄어드는 것은 B (순수 forward 시간). queue 대기 변화는 다른 요청 순서에 달려 있어 sim 으로만 추정한다.",
         "",
     ]
-    L += ["## Memo bypass vs FIFO (S4b)", ""]
+    L += [
+        "## 시뮬레이터 검증: 실측 FIFO vs sim FIFO (같은 trace)",
+        "",
+        f"사전 기준 {SIM_GATE} (상대 오차). 통과하지 못한 셀의 sim 개선율 (bypass / SJF / DAG / Oracle) 은 확정 해석하지 않는다.",
+        "",
+        "| 셀 | n | mean 실측/sim | P95 실측/sim | 처리량 실측/sim | 요청별 MAE s | 상대 MAE | |err| P95 s | Spearman | 신뢰 |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for c, v in data["sim_validation"].items():
+        m, s_, pr = v["measured"], v["sim_fifo"], v["per_request"]
+        L.append(
+            f"| {c} | {v['n']} | {f(m['mean'])} / {f(s_['mean'])} | {f(m['p95'])} / {f(s_['p95'])} | "
+            f"{f(m['throughput'])} / {f(s_['throughput'])} | {f(pr['mae_s'])} | {f(pr['rel_mae'])} | {f(pr['abs_err_p95_s'])} | "
+            f"{f(pr['spearman'])} | {'통과' if v['trusted'] else '실패: ' + ','.join(v['gate_fail'])} |"
+        )
+    L += [
+        "",
+        "## Memo bypass vs FIFO (S4b)",
+        "",
+        "- 비교는 sim FIFO vs sim FIFO+bypass (같은 spec). 실측 FIFO 와 sim bypass 를 직접 비교하면 sim 오차가 섞인다.",
+        "",
+    ]
     for c, v in data["bypass"].items():
         p = v["paired_bypass_minus_fifo"]
         L.append(
@@ -813,20 +986,23 @@ def main(argv=None) -> Path:
         cost[f"{m}@c{c}"] = v
         req_rows += [{"cell": f"{m}@c{c}", **r} for r in rr]
     ss = None if a.no_sim else _sim()
-    bypass, spec = {}, {}
+    bypass, spec, validation = {}, {}, {}
     for c in sorted({c for _, c in main_g["cells"]}):
         spec[f"c{c}"] = {"measured": measured_spec(main_g["cells"], c)}
         if ss:
             spec[f"c{c}"]["sim"] = speculation_study(ss, main_g["cells"], c)
             for m in ("B", "C", "Cbn"):
                 if (m, c) in main_g["cells"]:
-                    bypass[f"{m}@c{c}"] = bypass_study(ss, main_g["cells"][(m, c)], m, c)
+                    cell = main_g["cells"][(m, c)]
+                    validation[f"{m}@c{c}"] = sim_validation(ss, cell, m, c)
+                    bypass[f"{m}@c{c}"] = bypass_study(ss, cell, m, c)
     data = {
         "runs": {k: g["dirs"] for k, g in groups.items()},
         "configs": {k: g["cfg"] for k, g in groups.items()},
         "check_memo": mc,
         "code_facts": CODE_FACTS,
         "cost": cost,
+        "sim_validation": validation,
         "bypass": bypass,
         "memo_measured": measured_memo_compare(groups),
         "spec": spec,

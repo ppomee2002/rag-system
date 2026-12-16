@@ -79,12 +79,25 @@ def test_crag_cost_on_mock(runs):
     data = json.loads((d / "cost.json").read_text(encoding="utf-8"))
     b1 = data["cost"]["B@c1"]
     assert b1["config"]["memo"] is True
-    assert b1["reuse"]["reusable_pairs"] == sum(
-        b1["by_kind"][k]["memo_hits"] for k in ("grading", "internal_refine", "external_refine")
-    )
+    r = b1["reuse"]
+    assert r["status"] == "ok" and r["realized_in_this_run"] is True
+    assert r["dup_pairs"] == b1["by_kind"]["internal_refine"]["memo_hits"]
+    assert 0 < r["A_share_of_forward_pairs"] < 1
+    assert r["C_latency"]["all"]["share_of_e2e_sum"] is not None
+    v = data["sim_validation"]["B@c1"]
+    assert v["n"] == 9 and "trusted" in v and v["measured"]["throughput"] > 0
     bp = data["bypass"]["B@c1"]
     assert bp["paired_bypass_minus_fifo"]["n"] == 9
     assert "Oracle_sim" in data["spec"]["c1"]["sim"]["by_trace"]["B"]["sim_mean_e2e"]
     mm = data["memo_measured"]["cells"]["B@c1"]
     assert mm["workload_same_questions_and_actions"] is True
     assert (d / "report.md").exists() and (d / "fig5_t5_stage_share.png").exists()
+
+
+def test_inventory_on_mock(runs, capsys):
+    tmp, out = runs
+    inv = _load(ROOT / "experiments/prelim/inventory.py", "prelim_inventory")
+    res = inv.main(["--results", str(tmp / "results_true"), "--json"])
+    conds = res["c2_conds"]
+    assert len(conds) == 6 and {c["t5_policy"] for c in conds} == {"per_job_fifo"}
+    assert all(c["memo"] is True and c["source"] == "GPU_measured" for c in conds)
